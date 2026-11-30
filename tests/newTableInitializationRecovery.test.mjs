@@ -59,6 +59,10 @@ function fixture(component, engineName, key, failure) {
     ui: { switchToTable: async () => {} }, bridge: {
       getData: storage.getData,
       setData: async (key, task) => {
+        if (failure === 'first-target-save' && task.targetTableId && !failed) {
+          failed = true;
+          return false;
+        }
         if (saveReadyFails && task.taskId && !task.initializingTableId) { saveReadyFails = false; throw new Error('ready save failed'); }
         await storage.setData(key, task);
         saved = storage.current();
@@ -119,6 +123,18 @@ test('初始化完成标记保存失败：不写记录，下次恢复不重复�
   await f.open().start(f.initial); f.failReadySave();
   await f.open().resume(); assert.equal(f.rows.length, 0); assert.equal(f.saved().initializingTableId, 'created');
   await f.open().resume(); assert.equal(f.rows.length, 2); assert.deepEqual(f.adds, ['标题']); await f.finish();
+});
+
+test('关键词搜索新建表首次保存失败：保留原错误，暂停恢复说明只提示一次', async () => {
+  const f = fixture(...pages[1], 'first-target-save');
+  await f.open().start({ ...f.initial, writeMode: 'upsert' });
+  assert.equal(f.errors.length, 1);
+  assert.equal(f.errors[0].message, '保存任务进度失败：飞书未保存任务进度。已暂停，已写入的数据会保留，请点击「恢复任务」继续。');
+  assert.equal(f.errors[0].cause.message, '飞书未保存任务进度');
+  assert.equal(f.errors[0].unconfirmedNewTarget, true);
+  assert.equal(f.saved().taskId, 'task');
+  assert.equal(f.saved().targetTableId || '', '');
+  assert.equal(f.rows.length, 0);
 });
 
 for (const initializingTableId of [undefined, 'other', 'created']) {

@@ -1184,7 +1184,7 @@ export const useSocialData = (getTableName, api_key, fieldMapping = FIELD_MAPPIN
         resetParams();
       }
     } catch (error) {
-      if (options.appendState || error?.taskEnded) throw error;
+      if (options.appendState || error?.stopPolling || error?.taskEnded) throw error;
       if (options.stopAfterCurrentBatch) {
         const writeError = new Error(`${error?.message || '写入失败'}；已暂停写入，已写入的数据会保留，请点击「恢复任务」继续。`, { cause: error });
         writeError.writePaused = true;
