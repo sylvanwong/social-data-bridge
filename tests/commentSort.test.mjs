@@ -32,8 +32,8 @@ test('切换排序时只列出真正支持的平台，默认排序无需列平�
   });
   for (const [selected, expected] of [
     ['default', []],
-    ['time_descending', ['小红书', '微博', 'B站', '知乎', 'YouTube', '百度贴吧']],
-    ['like_count_descending', ['小红书']],
+    ['time_descending', ['小红书', '微博', 'B站', '知乎', 'YouTube', '百度贴吧', '得物']],
+    ['like_count_descending', ['小红书', '得物']],
     ['oldest', ['百度贴吧']],
   ]) {
     formData.value.sortType = selected;

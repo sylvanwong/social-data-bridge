@@ -14,6 +14,8 @@ export const PLATFORM_LABELS = {
   tieba: '百度贴吧',
   haokan: '好看视频',
   instagram: 'Instagram',
+  facebook: 'Facebook',
+  dewu: '得物',
   youtube: 'YouTube',
   x: 'X',
 };

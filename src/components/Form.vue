@@ -45,6 +45,8 @@ const TYPE_OPTIONS = [
   { value: "tieba", label: "百度贴吧" },
   { value: "haokan", label: "好看视频" },
   { value: "instagram", label: "Instagram" },
+  { value: "facebook", label: "Facebook" },
+  { value: "dewu", label: "得物" },
   { value: "youtube", label: "YouTube" },
   { value: "x", label: "X" },
 ]

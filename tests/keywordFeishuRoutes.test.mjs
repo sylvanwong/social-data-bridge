@@ -136,3 +136,23 @@ test('关键词恢复保留来源与游标，停止确认后写完剩余结果�
   assert.ok(reopened.calls.every(call => call.url.startsWith('/socialdatax/api/')));
   assert.equal(reopened.calls.find(call => call.method === 'post').data.after_id, 'previous-page');
 });
+
+test('Facebook关键词任务仅提交关键词和分页，使用现有点赞数字段', async () => {
+  const f = fixture();
+  f.bindings.formData1.value.social_type = 'facebook';
+  f.bindings.selectedFieldKeys.value = ['aweme_id', 'digg_count'];
+  await f.create('target');
+  assert.equal(f.calls[0].data.social_type, 'facebook');
+  assert.deepEqual(f.calls[0].data.filter_config, {});
+  assert.deepEqual(f.calls[0].data.selected_field_keys, ['aweme_id', 'digg_count']);
+});
+
+test('得物关键词任务保留排序、内容类型及作品和点赞数字段', async () => {
+  const f = fixture();
+  Object.assign(f.bindings.formData1.value, { social_type: 'dewu', sort_type: 'hot', content_type: 'image' });
+  f.bindings.selectedFieldKeys.value = ['aweme_id', 'digg_count'];
+  await f.create('target');
+  assert.equal(f.calls[0].data.social_type, 'dewu');
+  assert.deepEqual(f.calls[0].data.filter_config, { sort_type: 'hot', content_type: 'image' });
+  assert.deepEqual(f.calls[0].data.selected_field_keys, ['aweme_id', 'digg_count']);
+});

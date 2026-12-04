@@ -331,6 +331,11 @@ const tiktok_content_type_options = [
   { value: 'video', label: '视频' },
   { value: 'image', label: '图片' },
 ];
+const dewu_sort_type_options = [
+  { value: 'general', label: '综合' },
+  { value: 'hot', label: '最热' },
+  { value: 'time_descending', label: '最新' },
+];
 
 const isXhs = computed(() => formData1.value.social_type === 'xhs');
 const isDouyin = computed(() => formData1.value.social_type === 'douyin');
@@ -339,10 +344,11 @@ const isBilibili = computed(() => formData1.value.social_type === 'bilibili');
 const isWechat = computed(() => formData1.value.social_type === 'wechat');
 const isZhihu = computed(() => formData1.value.social_type === 'zhihu');
 const isYoutube = computed(() => formData1.value.social_type === 'youtube');
-const supportsDayRange = computed(() => !['haokan', 'youtube'].includes(formData1.value.social_type));
+const supportsDayRange = computed(() => !['haokan', 'youtube', 'facebook', 'dewu'].includes(formData1.value.social_type));
 const isX = computed(() => formData1.value.social_type === 'x');
 const isTiktok = computed(() => formData1.value.social_type === 'tiktok');
-const showSortType = computed(() => isDouyin.value || isXhs.value || isBilibili.value || isWechat.value || isZhihu.value || isYoutube.value || isX.value);
+const isDewu = computed(() => formData1.value.social_type === 'dewu');
+const showSortType = computed(() => isDouyin.value || isXhs.value || isBilibili.value || isWechat.value || isZhihu.value || isYoutube.value || isX.value || isDewu.value);
 const isBilibiliCustomDate = computed(() => isBilibili.value && formData1.value.publish_time_range === 'custom');
 const getDefaultSortType = (socialType) => {
   if (socialType === 'douyin') return 0;
@@ -668,6 +674,11 @@ const postSearchTask = async (targetTableId = "") => {
     filter_config = { sort_type: formData1.value.sort_type };
   } else if (socialType === 'tiktok') {
     filter_config = { content_type: formData1.value.content_type };
+  } else if (socialType === 'dewu') {
+    filter_config = {
+      sort_type: formData1.value.sort_type,
+      content_type: formData1.value.content_type,
+    };
   }
   showToast(`正在提交关键词搜索任务...${TASK_TOAST_SUFFIX}`, true);
   await keywordStreamTask.submit(async () => {
@@ -1104,6 +1115,9 @@ watch(selectedFieldKeys, (keys) => {
           <el-select v-else-if="isX" v-model="formData1.sort_type" placeholder="请选择" style="width: 100%">
             <el-option v-for="tl in x_sort_type_options" :key="tl.value" :label="tl.label" :value="tl.value" />
           </el-select>
+          <el-select v-else-if="isDewu" v-model="formData1.sort_type" placeholder="请选择" style="width: 100%">
+            <el-option v-for="tl in dewu_sort_type_options" :key="tl.value" :label="tl.label" :value="tl.value" />
+          </el-select>
         </el-form-item>
         <el-form-item label="" v-if="isXhs">
           <div slot="label" class="c-label">
@@ -1247,7 +1261,7 @@ watch(selectedFieldKeys, (keys) => {
             <el-option v-for="tl in youtube_duration_options" :key="tl.value" :label="tl.label" :value="tl.value" />
           </el-select>
         </el-form-item>
-        <el-form-item label="" v-if="isTiktok">
+        <el-form-item label="" v-if="isTiktok || isDewu">
           <div slot="label" class="c-label">内容类型</div>
           <el-select v-model="formData1.content_type" placeholder="请选择" style="width: 100%">
             <el-option v-for="tl in tiktok_content_type_options" :key="tl.value" :label="tl.label" :value="tl.value" />
@@ -1277,7 +1291,7 @@ watch(selectedFieldKeys, (keys) => {
               <span v-if="item.value === 'days'" class="range-unit">个自然日发布的作品</span>
             </el-radio>
           </el-radio-group>
-          <div v-if="!supportsDayRange" class="range-cost">{{ isYoutube ? 'YouTube' : '好看视频' }}搜索暂不支持按天获取，请按页获取或获取全部作品</div>
+          <div v-if="!supportsDayRange" class="range-cost">{{ isYoutube ? 'YouTube' : isDewu ? '得物' : formData1.social_type === 'facebook' ? 'Facebook' : '好看视频' }}搜索暂不支持按天获取，请按页获取或获取全部作品</div>
           <div class="range-cost">积分消耗取决于请求页数，各平台可能不同</div>
         </el-form-item>
 

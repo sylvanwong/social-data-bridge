@@ -12,6 +12,10 @@ test('五类任务区分正在停止、剩余写入和已写完，数量按结�
   const format = new Function(`${source}; return getTaskStoppingText;`)();
   for (const label of ['评论', '作品', '短剧', '作者']) {
     assert.equal(format({writtenCount:100}, label), `正在停止获取数据，已写入 100 条${label}。请勿关闭插件，关闭会中断数据写入`);
+    for (const status of [1, 2]) {
+      assert.equal(format({ latestStatus: { status }, writtenCount: 0 }, label),
+        `获取数据已结束，正在写入剩余结果，已写入 0 条${label}。请勿关闭插件，关闭会中断数据写入`);
+    }
     const task = {latestStatus:{status:3},resultCount:140,writtenCount:100};
     assert.equal(format(task,label), `获取数据已停止，剩余 40 条待写入，已写入 100 条${label}。请勿关闭插件，关闭会中断数据写入`);
     task.writtenCount=120;
@@ -44,7 +48,7 @@ for (const [page, engine, label] of [['CommentFetch','commentStreamTask','评论
       activeKeywordTaskId:{value:'task'}, activeCommentTaskId:{value:'task'}, activeProfileTaskId:{value:'task'},
       activeSeriesTaskId:{value:'task'}, taskId:{value:'task'} };
     if (page === 'ProfileFetch') {
-      Object.assign(bindings, { latestProfileResult: { value: null }, profileRetry: { value: null }, buildProfileTaskResult });
+      Object.assign(bindings, { profileStopConfirmation: { stop() {} }, latestProfileResult: { value: null }, profileRetry: { value: null }, buildProfileTaskResult });
       const helper = declarations.find(n => n.id.name === 'showProfileFieldProgress').init;
       bindings.showProfileFieldProgress = new Function(...Object.keys(bindings),
         `return (${source.slice(helper.start, helper.end)});`)(...Object.values(bindings));

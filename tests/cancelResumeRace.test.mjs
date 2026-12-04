@@ -11,6 +11,7 @@ import { loadRequestModule } from './helpers/requestService.mjs';
 import { buildProfileTaskResult } from '../src/utils/profileTaskResult.mjs';
 import { getPendingWriteLimit } from '../src/utils/taskWriteState.mjs';
 import { taskProgressView } from './helpers/taskStorage.mjs';
+import { createTaskStopConfirmation } from '../src/utils/taskStopConfirmation.mjs';
 
 const pages = [
   ['BloggerSearch', 'searchTask', 'cancel', 'resumeSavedTask'],
@@ -40,7 +41,7 @@ function mountTask(t, [page, engineName, cancelName, resumeName], options = {}) 
     'TASK_TOAST_SUFFIX', 'STREAM_RESULT_LIMIT', 'RESULT_BATCH_SIZE', 'listPageSize', 'normalizeCommentId',
     'showToast', 'hideToast', 'showCompletionToast', 'finishToast', 'showErrorMsg',
     'showFieldProgress', 'showProfileFieldProgress', 'getStreamProgressText',
-    'getStoppingText', 'stoppedCommentProgress', 'unwrapApiData', 'auth',
+    'getStoppingText', 'stoppedCommentProgress', 'unwrapApiData', 'auth', 'profileStopConfirmation',
     'getProfileTaskStatus', 'readAvailablePosts', 'getSeriesTask', 'getSeriesResults', 'getCommentResultLimit',
     'profileTaskApiPath', 'seriesTaskApiPath', 'keywordTaskApiPath', 'commentTaskApiPath', 'bloggerTaskApiPath',
     'restoreTask', 'restoreProfileTask', 'restoreSeriesTask', 'taskActionState', 'handleTaskAction', engineName, cancelName, resumeName,
@@ -76,7 +77,7 @@ function mountTask(t, [page, engineName, cancelName, resumeName], options = {}) 
     bitable, (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId; }, id => timers.delete(id));
   const dependencies = { executionResult: useTaskExecutionResult(), latestExecutionResult: { value: null }, buildTaskExecutionResult,
     ...loadRequestModule(),
-    computed, ref, nextTick, useTaskFeedback, useIncrementalTask, getTaskStoppingText, getPendingWriteLimit, buildProfileTaskResult,
+    computed, ref, nextTick, useTaskFeedback, useIncrementalTask, getTaskStoppingText, getPendingWriteLimit, buildProfileTaskResult, createTaskStopConfirmation,
     loading: ref(false), props: { api_key: 'test-key' }, commentSubmission: { pending: null },
     ElMessage: notice => notices.push(notice), showErrorMsg: message => notices.push({ message }),
     console: { error() {}, log() {} },
@@ -111,7 +112,8 @@ function mountTask(t, [page, engineName, cancelName, resumeName], options = {}) 
   if (statements.includes('const showErrorMsg =')) delete dependencies.showErrorMsg;
   const create = new Function(...Object.keys(dependencies), `${statements}
     if (typeof isSubmitting !== 'undefined') isSubmitting.value = false;
-    return { latestProfileResult: typeof latestProfileResult === 'undefined' ? null : latestProfileResult,
+    return { stopConfirmation: typeof profileStopConfirmation === 'undefined' ? null : profileStopConfirmation,
+      latestProfileResult: typeof latestProfileResult === 'undefined' ? null : latestProfileResult,
       pausedWriteCount: typeof pausedWriteCount === 'undefined' ? null : pausedWriteCount, feedback, loading, engine: ${engineName}, cancel: ${cancelName}, resume: ${resumeName}, taskActionState, action: handleTaskAction,
       stopping: typeof cancelling !== 'undefined' ? cancelling : isCancelling, hasRecoverableTask,
       requiresReopen: typeof requiresReopen !== 'undefined' ? requiresReopen : recoveryRequiresReopen };`);
@@ -119,7 +121,7 @@ function mountTask(t, [page, engineName, cancelName, resumeName], options = {}) 
   const renderer = createRenderer({ createComment: () => ({}), insert() {}, remove() {}, parentNode() {}, nextSibling() {} });
   const app = renderer.createApp({ setup() { state = create(...Object.values(dependencies)); return () => null; } });
   app.mount({});
-  t.after(() => { state.engine.stop(); app.unmount(); });
+  t.after(() => { state.stopConfirmation?.stop(); state.engine.stop(); app.unmount(); });
   return { state, stops, notices, writeStarted, writePending, timers, bitable, props: dependencies.props, setPhase: value => { phase = value; }, setStatus: value => { status = { ...status, ...value }; },
     poll: async () => {
       const entry = [...timers.entries()].find(([, timer]) => timer.delay === 2000);
