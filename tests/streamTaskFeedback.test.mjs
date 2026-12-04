@@ -10,6 +10,8 @@ import { parse as parseJS } from '@babel/parser';
 import { createRenderer, defineComponent, nextTick, ref } from 'vue';
 import { useTaskFeedback } from '../src/composables/useTaskFeedback.mjs';
 import { loadRequestModule } from './helpers/requestService.mjs';
+import { createTaskStopConfirmation } from '../src/utils/taskStopConfirmation.mjs';
+import { getTaskStoppingText } from '../src/utils/taskStopText.js';
 
 const pages = [
   ['ProfileFetch', 'profileStreamTask', 'resumeSavedStreamTask', 'handleImmediateSubmit', '作品'],
@@ -18,6 +20,32 @@ const pages = [
 ];
 const defer = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const flush = async () => { for (let i = 0; i < 15; i++) await Promise.resolve(); await nextTick(); };
+
+test('作者作品附件写入等待期间，停止回执及确认状态立即反映在真实反馈状态', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const task = { taskId: 'task-1', latestStatus: { status: 0 }, writtenCount: 0 };
+  const pending = defer();
+  const f = fixture(t, 'ProfileFetch', 'profileStreamTask', {
+    createTaskStopConfirmation, getTaskStoppingText,
+    profileStreamTask: { getActiveTask: () => task },
+    getProfileTaskStatus: () => pending.promise,
+    request: async () => ({ data: { sta: 0, data: { status: 0, cancel_requested: true } } }),
+  });
+  const confirmation = f.handler('profileStopConfirmation');
+  f.bindings.profileStopConfirmation = confirmation;
+  t.after(() => confirmation.stop());
+  await f.handler('cancelProfileTask')();
+  assert.equal(task.latestStatus.cancel_requested, true);
+  assert.match(f.feedback.toastText.value, /正在停止获取数据/);
+  t.mock.timers.tick(2000);
+  pending.resolve({ status: 3, cancel_requested: true });
+  await flush();
+  assert.equal(task.latestStatus.status, 3);
+  assert.match(f.feedback.toastText.value, /获取数据已停止，正在写入剩余结果/);
+  assert.doesNotMatch(f.feedback.toastText.value, /正在停止获取数据/);
+  assert.equal(task.writtenCount, 0);
+  assert.equal(f.bindings.isCancelling.value, true);
+});
 
 // Execute each real page handler with real Vue feedback; only task/SDK/network boundaries are substituted.
 function fixture(t, page, taskName, overrides = {}) {
@@ -48,6 +76,7 @@ function fixture(t, page, taskName, overrides = {}) {
     validateConfiguredInputFilter: async () => null, mappingDraft: ref([]), cloneFieldMappings: fields => fields,
     commentSubmission: { pending: null },
     restoreProfileTask() {}, restoreSeriesTask() {},
+    profileStopConfirmation: { start() {}, stop() {} },
     getTaskStoppingText: (task, label) => `正在停止获取数据，已写入 ${task?.writtenCount || 0} 条${label}。请勿关闭插件，关闭会中断数据写入`,
     ElNotification: message => notifications.push(message), ElMessage: message => notifications.push(message),
     showErrorMsg: message => notifications.push({ message, type: 'error' }),

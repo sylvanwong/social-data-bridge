@@ -90,13 +90,13 @@ const FIELD_CONFIG = typeof props !== 'undefined' && props.productDetail
   { key: "title", name: "标题", type: FieldType.Text, defaultSelected: true, getValue: (item) => item?.title ?? "" },
   { key: "content", name: "正文", type: FieldType.Text, defaultSelected: true, getValue: (item) => item?.content ?? "" },
   { key: "caption", name: "标签", legacyNames: ["标签文本"], type: FieldType.MultiSelect, defaultSelected: true, getValue: (item) => item?.caption ?? "" },
-  { key: "duration", name: "视频时长", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => Number(item?.duration) || 0 },
+  { key: "duration", name: "视频时长", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => ["facebook", "dewu"].includes(item?.social_type) && item?.duration == null ? null : Number(item?.duration) || 0 },
   { key: "view_count", name: "播放量", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => item?.view_count == null ? null : Number(item.view_count) || 0 },
-  { key: "digg_count", name: "点赞数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => Number(item?.digg_count) || 0 },
+  { key: "digg_count", name: "点赞数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => ["facebook", "dewu"].includes(item?.social_type) && item?.digg_count == null ? null : Number(item?.digg_count) || 0 },
   { key: "coin_count", name: "投币数", hint: "仅B站", type: FieldType.Number, defaultSelected: false, formatter: NumberFormatter.INTEGER, getValue: (item) => item?.coin_count == null ? null : Number(item.coin_count) || 0 },
-  { key: "comment_count", name: "评论数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => Number(item?.comment_count) || 0 },
-  { key: "collect_count", name: "收藏数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => Number(item?.collect_count) || 0 },
-  { key: "share_count", name: "分享数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => Number(item?.share_count) || 0 },
+  { key: "comment_count", name: "评论数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => ["facebook", "dewu"].includes(item?.social_type) && item?.comment_count == null ? null : Number(item?.comment_count) || 0 },
+  { key: "collect_count", name: "收藏数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => ["facebook", "dewu"].includes(item?.social_type) && item?.collect_count == null ? null : Number(item?.collect_count) || 0 },
+  { key: "share_count", name: "分享数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => ["facebook", "dewu"].includes(item?.social_type) && item?.share_count == null ? null : Number(item?.share_count) || 0 },
   { key: "note_url", name: "作品链接", type: FieldType.Url, defaultSelected: true, getValue: (item) => item?.note_url ?? "" },
   { key: "origin_cover", name: "封面链接", type: FieldType.Text, defaultSelected: true, getValue: (item) => item?.origin_cover ?? "" },
   { key: "origin_cover_attachment", name: "封面附件", type: FieldType.Attachment, defaultSelected: true, getUrls: (item) => (item?.origin_cover && typeof item.origin_cover === 'string') ? [httpToHttps(item.origin_cover)] : [], getFileName: () => 'cover' },
@@ -321,15 +321,18 @@ const normalizeFinalFileName = (url, finalName, blob, config, item) => {
   return `${getFileBaseName(finalName)}${ext}`;
 };
 
-const isXhsCover = (item, config) => config.key === 'origin_cover_attachment'
-  && String(item?.social_type || '').trim().toLowerCase() === 'xhs';
+const getCoverImageMode = (item, config) => {
+  if (config.key !== 'origin_cover_attachment') return '';
+  const platform = String(item?.social_type || '').trim().toLowerCase();
+  return ['xhs', 'dewu'].includes(platform) ? `${platform}_cover` : '';
+};
 
-const buildProxyDownloadUrl = (url, fileName, xhsCover = false) => {
+const buildProxyDownloadUrl = (url, fileName, imageMode = '') => {
   const params = new URLSearchParams({
     url,
     file_name: fileName,
   });
-  if (xhsCover) params.set('image_mode', 'xhs_cover');
+  if (imageMode) params.set('image_mode', imageMode);
   return buildFeishuApiUrl(`${buildFeishuApiPath('/v1/feishu/xhs_download_proxy')}?${params.toString()}`);
 };
 
@@ -338,7 +341,7 @@ const shouldUseProxyFirst = (item, config) => {
     return false;
   }
 
-  return isXhsCover(item, config) || String(item?.social_type || '').trim().toLowerCase() === 'instagram';
+  return !!getCoverImageMode(item, config) || String(item?.social_type || '').trim().toLowerCase() === 'instagram';
 };
 
 const fetchAttachmentResponse = async (requestUrl, useProxy, signal) => {
@@ -354,7 +357,7 @@ const fetchAttachmentResponse = async (requestUrl, useProxy, signal) => {
 };
 
 const downloadAttachmentAsFile = async (url, finalName, config, item) => {
-  const proxyUrl = buildProxyDownloadUrl(url, finalName, isXhsCover(item, config));
+  const proxyUrl = buildProxyDownloadUrl(url, finalName, getCoverImageMode(item, config));
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), ATTACHMENT_DOWNLOAD_TIMEOUT);
 

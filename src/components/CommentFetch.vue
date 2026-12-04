@@ -108,8 +108,8 @@ const FIELD_CONFIG = [
   { key: "profile_url", name: "评论者主页链接", legacyNames: ["作者主页链接"], type: FieldType.Url, defaultSelected: true, getValue: (item) => item?.profile_url ?? "" },
   { key: "avatar", name: "评论者头像", type: FieldType.Text, defaultSelected: true, getValue: (item) => item?.avatar ?? "" },
   { key: "ip_label", name: "IP属地", type: FieldType.Text, defaultSelected: true, getValue: (item) => item?.ip_label ?? "" },
-  { key: "digg_count", name: "点赞数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => Number(item?.digg_count) || 0 },
-  { key: "reply_comment_total", name: "回复数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => Number(item?.reply_comment_total) || 0 },
+  { key: "digg_count", name: "点赞数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => ["facebook", "dewu"].includes(item?.social_type) && item?.digg_count == null ? null : Number(item?.digg_count) || 0 },
+  { key: "reply_comment_total", name: "回复数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => ["facebook", "dewu"].includes(item?.social_type) && item?.reply_comment_total == null ? null : Number(item?.reply_comment_total) || 0 },
   { key: "t_create", name: "评论时间", type: FieldType.DateTime, defaultSelected: true, dateFormat: DateFormatter.DATE_TIME, getValue: (item) => (item?.t_create == null || item.t_create === '' ? null : item.t_create * 1000) },
 ];
 const FIELD_TYPE_NAME = {
@@ -202,8 +202,8 @@ const pages_options = [
 ];
 const commentSortOptions = [
   { value: 'default', label: '平台默认排序', platforms: [] },
-  { value: 'time_descending', label: '最新评论优先', platforms: ['小红书', '微博', 'B站', '知乎', 'YouTube', '百度贴吧'] },
-  { value: 'like_count_descending', label: '点赞最多优先（仅小红书）', platforms: ['小红书'] },
+  { value: 'time_descending', label: '最新评论优先', platforms: ['小红书', '微博', 'B站', '知乎', 'YouTube', '百度贴吧', '得物'] },
+  { value: 'like_count_descending', label: '点赞最多优先', platforms: ['小红书', '得物'] },
   { value: 'oldest', label: '最早评论优先（仅贴吧）', platforms: ['百度贴吧'] },
 ];
 const commentSortPlatforms = computed(() => commentSortOptions.find(option => option.value === formData.value.sortType)?.platforms || []);

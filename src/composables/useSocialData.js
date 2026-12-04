@@ -261,13 +261,17 @@ const getBlobExtension = (blob) => ({
   'image/heif': 'heic',
 }[String(blob.type || '').split(';')[0].trim().toLowerCase()]);
 
-const downloadAttachmentAsFile = async (url, fileName, apiKey, xhsCover = false) => withAttachmentDownloadSlot(async () => {
+const downloadAttachmentAsFile = async (url, fileName, apiKey, coverPlatform = '', assertActive) => withAttachmentDownloadSlot(async () => {
+  assertActive?.();
+  const xhsCover = coverPlatform === 'xhs';
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), ATTACHMENT_DOWNLOAD_TIMEOUT);
   const proxyParams = new URLSearchParams({ url, file_name: fileName });
   if (xhsCover) proxyParams.set('image_mode', 'xhs_cover');
+  else if (coverPlatform === 'dewu') proxyParams.set('image_mode', 'dewu_cover');
   const proxyUrl = buildFeishuApiUrl(`${buildFeishuApiPath('/v1/feishu/xhs_download_proxy')}?${proxyParams.toString()}`);
   const download = async (requestUrl, useProxy = false) => {
+    assertActive?.();
     const response = await fetch(requestUrl, {
       signal: controller.signal,
       ...(useProxy ? { headers: { authorization: `Bearer ${apiKey}` } } : {}),
@@ -280,7 +284,7 @@ const downloadAttachmentAsFile = async (url, fileName, apiKey, xhsCover = false)
   };
 
   try {
-    if (xhsCover) return await download(proxyUrl, true);
+    if (xhsCover || coverPlatform === 'dewu') return await download(proxyUrl, true);
     try {
       return await download(url);
     } catch (error) {
@@ -292,11 +296,13 @@ const downloadAttachmentAsFile = async (url, fileName, apiKey, xhsCover = false)
   }
 });
 
-const createAttachmentFiles = async (config, item, apiKey, onDownloadFailure) => {
+const createAttachmentFiles = async (config, item, apiKey, onDownloadFailure, assertActive) => {
   const urls = getAttachmentUrls(config, item);
+  const coverPlatform = config.key === 'cover_attachment' ? item?.social_type : '';
   const results = await Promise.allSettled(urls.map((url, index) =>
-    downloadAttachmentAsFile(url, getAttachmentFileName(url, config.getFileName?.(item), index, urls.length), apiKey, isXhsCover(config, item))
+    downloadAttachmentAsFile(url, getAttachmentFileName(url, config.getFileName?.(item), index, urls.length), apiKey, coverPlatform, assertActive)
   ));
+  assertActive?.();
 
   return results.flatMap(result => {
     if (result.status === 'fulfilled') return [result.value];
@@ -334,12 +340,19 @@ const uploadAttachmentFilesInBatch = async (entries, assertActive) => {
 
 // Download the page continuously; upload groups as they become ready.
 // Only one SDK upload is in flight, while downloads keep their three-slot limit.
-const prepareAttachmentPipeline = async (entries, apiKey, metrics = null, uploadBatchSize = 10, assertActive) => {
+const prepareAttachmentPipeline = async (entries, apiKey, metrics = null, uploadBatchSize = 10, assertActive, onProgress) => {
   const startedAt = performance.now();
   let uploadMs = 0;
   let attachmentCount = 0;
   let attachmentBytes = 0;
   let downloadRetryCount = 0;
+  let downloaded = 0;
+  let uploaded = 0;
+  const reportProgress = () => {
+    assertActive?.();
+    if (entries.length) onProgress?.(`正在处理附件，下载处理 ${downloaded}/${entries.length} 项，上传处理 ${uploaded}/${entries.length} 项`);
+  };
+  reportProgress();
   const downloads = entries.map(async (entry) => {
     const expected = getAttachmentUrls(entry.config, entry.item).length;
     let files = [];
@@ -347,10 +360,11 @@ const prepareAttachmentPipeline = async (entries, apiKey, metrics = null, upload
     // CDN/proxy requests can fail transiently. The benchmark retries a
     // failed item twice, while still rejecting permanent partial downloads.
     for (let attempt = 0; attempt < 3 && files.length !== expected; attempt += 1) {
+      assertActive?.();
       if (attempt > 0) downloadRetryCount += 1;
       files = await createAttachmentFiles(entry.config, entry.item, apiKey, error => {
         failureReason = error?.name === 'AbortError' ? '下载超时' : (error?.message || '网络请求失败');
-      });
+      }, assertActive);
       if (files.length !== expected && attempt < 2) {
         await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
       }
@@ -361,6 +375,8 @@ const prepareAttachmentPipeline = async (entries, apiKey, metrics = null, upload
     }
     attachmentCount += files.length;
     attachmentBytes += files.reduce((sum, file) => sum + file.size, 0);
+    downloaded += 1;
+    reportProgress();
     return { ...entry, files };
   });
   // Attach rejection handlers to every group immediately, even when an earlier
@@ -381,6 +397,8 @@ const prepareAttachmentPipeline = async (entries, apiKey, metrics = null, upload
       if (error) throw error;
       const uploadStartedAt = performance.now();
       await uploadAttachmentFilesInBatch(value, assertActive);
+      uploaded += value.length;
+      reportProgress();
       uploadMs += performance.now() - uploadStartedAt;
     }
   })();
@@ -917,15 +935,15 @@ export const useSocialData = (getTableName, api_key, fieldMapping = FIELD_MAPPIN
       const attachmentEntries = [];
       for (const fieldItem of availableFieldList) {
         if (fieldItem.config.type !== FieldType.Attachment) continue;
-        const xhsItems = list.filter(item => isXhsCover(fieldItem.config, item));
-        if (!xhsItems.length) continue;
+        const attachmentItems = options.attachmentPipeline ? list : list.filter(item => isXhsCover(fieldItem.config, item));
+        if (!attachmentItems.length) continue;
         fieldItem.extra.preloadedFiles = new Map();
-        for (const item of xhsItems) {
+        for (const item of attachmentItems) {
           attachmentEntries.push({ item, config: fieldItem.config, target: fieldItem.extra.preloadedFiles });
         }
       }
       if (options.attachmentPipeline) {
-        await prepareAttachmentPipeline(attachmentEntries, api_key, metrics, options.uploadBatchSize || 10, options.assertActive);
+        await prepareAttachmentPipeline(attachmentEntries, api_key, metrics, options.uploadBatchSize || 10, options.assertActive, options.onProgress);
       } else {
         const downloadStartedAt = metrics ? performance.now() : 0;
         const downloaded = await Promise.all(attachmentEntries.map(async entry => ({

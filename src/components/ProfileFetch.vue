@@ -5,6 +5,7 @@ import { readRecordIds, readUniqueSourceLinks } from '../utils/sourceTableRows.m
 import TaskFeedback from './TaskFeedback.vue';
 import { useTaskFeedback } from '@/composables/useTaskFeedback.mjs';
 import { getTaskStoppingText } from '@/utils/taskStopText';
+import { createTaskStopConfirmation } from '@/utils/taskStopConfirmation.mjs';
 import { createTableConfigSaver, parseTableConfigList } from '@/utils/tableOutputConfig.mjs';
 import InputFilterEditor from './InputFilterEditor.vue';
 import { cloneInputFilter, prepareInputFilter, filterRecordIds } from '@/utils/inputFilter.mjs';
@@ -750,12 +751,21 @@ const getProfileTaskStatus = async (task) => {
     baseURL: task.apiBaseUrl ?? API_BASE_URL,
     headers: { authorization: `Bearer ${props.api_key}` },
   });
-  return unwrapApiData(response.data);
+  const status = unwrapApiData(response.data);
+  // A status request sent before cancellation may return after the confirmed terminal state.
+  return [1, 2, 3].includes(Number(task.latestStatus?.status)) && Number(status.status) === 0
+    ? { ...status, ...task.latestStatus } : status;
 };
+
+const profileStopConfirmation = createTaskStopConfirmation({
+  getStatus: getProfileTaskStatus,
+  isActive: task => !componentUnmounted && !clearing.value && profileStreamTask.getActiveTask() === task,
+  onStatus: (_status, task) => showToast(getStoppingText(task), true),
+});
 
 const readAvailablePosts = async (streamTask) => {
   const limit = getPendingWriteLimit(streamTask, STREAM_RESULT_LIMIT)
-    ?? (streamTask.selectedFieldKeys?.includes('cover_attachment') ? 40 : STREAM_RESULT_LIMIT);
+    ?? (streamTask.selectedFieldKeys?.includes('cover_attachment') ? 5 : STREAM_RESULT_LIMIT);
   const response = await feishuRequest({
     url: profileTaskApiPath(streamTask, '/v1/feishu/post/list'),
     method: 'post',
@@ -859,6 +869,7 @@ const profileStreamTask = useIncrementalTask({
   },
   onWriting: (items, task) => showProfileFieldProgress(`正在写入 ${items.length} 条作品`, task),
   onFinish: (status, task) => {
+    profileStopConfirmation.stop();
     clearing.value = false;
     loading.value = false; isCancelling.value = false; activeProfileTaskId.value = ''; activeStreamTask = null;
     hasRecoverableTask.value = false; recoveryRequiresReopen.value = false;
@@ -895,6 +906,7 @@ const profileStreamTask = useIncrementalTask({
       { stopped, failCount: stopped ? result.failed : 0, type: failed ? 'error' : partial || incomplete ? 'warning' : undefined, empty: !task.writtenCount });
   },
   onError: (error, task) => {
+    profileStopConfirmation.stop();
     clearing.value = false;
     loading.value = false; isCancelling.value = false; activeProfileTaskId.value = ''; activeStreamTask = null;
     hasRecoverableTask.value = !!task?.taskId || !!error.taskCreated;
@@ -908,7 +920,7 @@ const profileStreamTask = useIncrementalTask({
   },
 });
 
-const stopStreamTask = () => { profileStreamTask.stop(); activeStreamTask = null; };
+const stopStreamTask = () => { profileStopConfirmation.stop(); profileStreamTask.stop(); activeStreamTask = null; };
 const resumeSavedStreamTask = async (endMissingTarget = false, expectedTask) => {
   if (componentUnmounted || isSubmitting.value || loading.value) return;
   if (recoveryRequiresReopen.value) return;
@@ -993,6 +1005,9 @@ const cancelProfileTask = async (savedTask) => {
     const data = response.data;
     if (data?.sta !== 0) {
       throw new Error(data?.msg || '停止任务失败');
+    }
+    if (!savedTask && !componentUnmounted && !clearing.value && profileStreamTask.getActiveTask() === task) {
+      profileStopConfirmation.start(task, data.data);
     }
     return data.data;
   } catch (error) {

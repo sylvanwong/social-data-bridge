@@ -7,6 +7,7 @@ import { loadRequestModule } from './helpers/requestService.mjs';
 import { getPendingWriteLimit } from '../src/utils/taskWriteState.mjs';
 
 function fixture(task = { taskId: 'old-task' }) {
+  let activeTask = task;
   const source = parse(fs.readFileSync(new URL('../src/components/ProfileFetch.vue', import.meta.url), 'utf8')).descriptor.scriptSetup.content;
   const declarations = parseJS(source, { sourceType: 'module' }).program.body
     .filter(node => node.type === 'VariableDeclaration').flatMap(node => node.declarations);
@@ -17,6 +18,7 @@ function fixture(task = { taskId: 'old-task' }) {
     return { config, status: 200, data: { sta: 0, data: { task_id: 'new-task', status: 0, data: [], count: 0 } } };
   };
   let submitted;
+  const confirmations = [];
   const bindings = {
     ...api, getPendingWriteLimit, request: api.service, props: { api_key: 'test-only' }, componentUnmounted: false,
     isCancelling: { value: false }, clearing: { value: false },
@@ -25,7 +27,8 @@ function fixture(task = { taskId: 'old-task' }) {
     cloneFieldMappings: fields => structuredClone(fields), normalizeWorkFetchRange: () => ({ type: 'pages', value: 1 }),
     getStoppingText: () => '正在停止', showToast() {}, showErrorMsg: message => assert.fail(message),
     restoreProfileTask() {},
-    profileStreamTask: { getActiveTask: () => task, submit: async create => { submitted = await create(); } },
+    profileStopConfirmation: { start: (...args) => confirmations.push(args), stop() {} },
+    profileStreamTask: { getActiveTask: () => activeTask, submit: async create => { submitted = await create(); } },
   };
   const names = ['STREAM_RESULT_LIMIT', 'profileTaskApiPath', 'unwrapApiData', 'getProfileTaskStatus', 'readAvailablePosts', 'postProfileTask', 'cancelProfileTask'];
   const helpers = names.map(name => {
@@ -34,8 +37,33 @@ function fixture(task = { taskId: 'old-task' }) {
     return `const ${name} = ${source.slice(node.init.start, node.init.end)};`;
   }).join('\n');
   const handlers = new Function(...Object.keys(bindings), `${helpers}; return { ${names.join(',')} };`)(...Object.values(bindings));
-  return { ...handlers, calls, submitted: () => submitted };
+  return { ...handlers, calls, confirmations, submitted: () => submitted, setActive: value => { activeTask = value; } };
 }
+
+test('作者作品停止成功立即交付返回状态，不等待当前附件批次完成', async () => {
+  const task = { taskId: 'old-task', latestStatus: { status: 0 } };
+  const f = fixture(task);
+  await f.cancelProfileTask();
+  assert.equal(f.confirmations.length, 1);
+  assert.equal(f.confirmations[0][0], task);
+  assert.equal(f.confirmations[0][1].status, 0);
+});
+
+test('作者作品停止成功晚于任务切换时，不更新新任务或重启旧状态查询', async () => {
+  const f = fixture();
+  const stopping = f.cancelProfileTask();
+  f.setActive({ taskId: 'new-task' });
+  await stopping;
+  assert.equal(f.confirmations.length, 0);
+});
+
+test('停止已确认后，旧状态请求不能把终态回退为运行中', async () => {
+  const task = { taskId: 'old-task', latestStatus: { status: 3, cancel_requested: true } };
+  const f = fixture(task);
+  const status = await f.getProfileTaskStatus(task);
+  assert.equal(status.status, 3);
+  assert.equal(status.cancel_requested, true);
+});
 
 test('本次执行结果使用现有面板并默认展开', () => {
   const template = parse(fs.readFileSync(new URL('../src/components/ProfileFetch.vue', import.meta.url), 'utf8')).descriptor.template.content;
@@ -88,7 +116,7 @@ for (const [label, task, base, prefix] of [
   });
 }
 
-for (const [selectedFieldKeys, limit] of [[['aweme_id'], 100], [['aweme_id', 'cover_attachment'], 40]]) {
+for (const [selectedFieldKeys, limit] of [[['aweme_id'], 100], [['aweme_id', 'cover_attachment'], 5]]) {
   test(`作品结果按原任务附件快照每批读取${limit}条并保留恢复游标`, async () => {
     const task = { taskId: 'saved-task', selectedFieldKeys, cursor: 'saved-cursor' };
     const f = fixture(task);
