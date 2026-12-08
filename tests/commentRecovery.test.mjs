@@ -26,7 +26,7 @@ function load(name, bindings = {}) {
     bindings.isFieldTypeCompatible ??= load('isFieldTypeCompatible', bindings);
   }
   const node = declarations.find(node => node.id.name === name).init;
-  bindings = { latestExecutionResult: { value: null }, buildTaskExecutionResult, ...loadRequestModule(), resolveWritableField, nextTick, ...bindings };
+  bindings = { props: {}, latestExecutionResult: { value: null }, buildTaskExecutionResult, ...loadRequestModule(), resolveWritableField, nextTick, ...bindings };
   if (bindings.request) bindings.feishuRequest = config => bindings.request(config);
   bindings.feedback ??= { begin() {}, progress() {}, finish: (text, options) => bindings.showCompletionToast?.(text, options), fail: error => bindings.showErrorMsg?.(error?.message || error), hide() {} };
   return new Function(...Object.keys(bindings), `const ${name} = ${source.slice(node.start, node.end)}; return ${name};`)(...Object.values(bindings));

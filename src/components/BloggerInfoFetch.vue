@@ -213,6 +213,7 @@ const editingTaskId = ref(null);
 const taskDialogForm = ref(getDefaultTaskDialogForm());
 const taskList = ref([]);
 const taskListLoading = ref(false);
+const pendingTaskRequests = new Set();
 const taskManagerExpanded = ref(false);
 
 const syncMainFormToTaskForm = () => {
@@ -1432,6 +1433,8 @@ const loadTaskList = async () => {
     return;
   }
 
+  const excludedTaskIds = new Set();
+  pendingTaskRequests.add(excludedTaskIds);
   taskListLoading.value = true;
 
   try {
@@ -1451,12 +1454,13 @@ const loadTaskList = async () => {
       throw new Error(res.msg || '获取定时任务失败');
     }
 
-    taskList.value = parseTaskList(res.data);
+    taskList.value = parseTaskList(res.data).filter(task => !excludedTaskIds.has(task.id));
   } catch (error) {
     console.error('获取定时任务失败:', error);
     ElMessage({ plain: true, message: error.message || '获取定时任务失败', type: 'error', duration: 5000 });
     taskList.value = [];
   } finally {
+    pendingTaskRequests.delete(excludedTaskIds);
     taskListLoading.value = false;
   }
 };
@@ -1691,6 +1695,12 @@ const saveTask = async () => {
   }
 };
 
+const excludeTaskFromPendingRequests = (taskId) => {
+  for (const excludedTaskIds of pendingTaskRequests) {
+    excludedTaskIds.add(taskId);
+  }
+};
+
 const deleteTask = async (task) => {
   if (!confirm(`确定删除任务「${getTaskDisplayName(task)}」吗？`)) {
     return;
@@ -1709,6 +1719,7 @@ const deleteTask = async (task) => {
       throw new Error(res.msg || '删除定时任务失败');
     }
 
+    excludeTaskFromPendingRequests(task.id);
     ElMessage({ plain: true, message: '定时任务已删除', type: 'success' , duration: 3000 });
     await loadTaskList();
   } catch (error) {
@@ -1718,6 +1729,8 @@ const deleteTask = async (task) => {
 };
 
 const toggleTaskStatus = async (task) => {
+  const excludedTaskIds = new Set();
+  pendingTaskRequests.add(excludedTaskIds);
   try {
     const nextEnabled = !(task.enabled ?? task.schedule?.enabled);
     const response = await feishuRequest({
@@ -1731,8 +1744,14 @@ const toggleTaskStatus = async (task) => {
 
     const res = response.data;
     if (res.sta !== 0) {
+      if (res.sta === -1 && res.msg === '任务不存在') {
+        excludeTaskFromPendingRequests(task.id);
+        taskList.value = taskList.value.filter(item => item.id !== task.id);
+      }
       throw new Error(res.msg || '更新任务状态失败');
     }
+
+    if (excludedTaskIds.has(task.id)) return;
 
     const returnedTask = res.data?.task || res.data?.item || res.data;
     if (returnedTask && typeof returnedTask === 'object') {
@@ -1750,6 +1769,8 @@ const toggleTaskStatus = async (task) => {
   } catch (error) {
     console.error('更新任务状态失败:', error);
     ElMessage({ plain: true, message: error.message || '更新任务状态失败', type: 'error', duration: 5000 });
+  } finally {
+    pendingTaskRequests.delete(excludedTaskIds);
   }
 };
 
