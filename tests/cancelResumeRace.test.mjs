@@ -1,5 +1,6 @@
 import { useTaskExecutionResult } from '../src/composables/useTaskExecutionResult.mjs';
 import { buildTaskExecutionResult } from '../src/utils/taskExecutionResult.mjs';
+import { getDramaCommentEntry } from '../src/utils/dramaFields.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -37,7 +38,7 @@ function mountTask(t, [page, engineName, cancelName, resumeName], options = {}) 
     'submitting', 'isSubmitting', 'cancelling', 'isCancelling', 'clearing', 'taskId',
     'activeKeywordTaskId', 'activeProfileTaskId', 'activeCommentTaskId', 'activeSeriesTaskId',
     'hasRecoverableTask', 'requiresReopen', 'recoveryRequiresReopen', 'componentUnmounted',
-    'pausedWriteCount', 'activeStreamTask', 'activeSeriesTask', 'feedback', 'latestProfileResult', 'profileRetry', 'storageKey', 'STREAM_TASK_STORAGE_KEY',
+    'pausedWriteCount', 'activeStreamTask', 'activeSeriesTask', 'feedback', 'latestProfileResult', 'profileRetry', 'dramaEntry', 'storageKey', 'STREAM_TASK_STORAGE_KEY',
     'TASK_TOAST_SUFFIX', 'STREAM_RESULT_LIMIT', 'RESULT_BATCH_SIZE', 'listPageSize', 'normalizeCommentId',
     'showToast', 'hideToast', 'showCompletionToast', 'finishToast', 'showErrorMsg',
     'showFieldProgress', 'showProfileFieldProgress', 'getStreamProgressText',
@@ -77,7 +78,7 @@ function mountTask(t, [page, engineName, cancelName, resumeName], options = {}) 
     bitable, (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId; }, id => timers.delete(id));
   const dependencies = { executionResult: useTaskExecutionResult(), latestExecutionResult: { value: null }, buildTaskExecutionResult,
     ...loadRequestModule(),
-    computed, ref, nextTick, useTaskFeedback, useIncrementalTask, getTaskStoppingText, getPendingWriteLimit, buildProfileTaskResult, createTaskStopConfirmation,
+    getDramaCommentEntry, computed, ref, nextTick, useTaskFeedback, useIncrementalTask, getTaskStoppingText, getPendingWriteLimit, buildProfileTaskResult, createTaskStopConfirmation,
     loading: ref(false), props: { api_key: 'test-key' }, commentSubmission: { pending: null },
     ElMessage: notice => notices.push(notice), showErrorMsg: message => notices.push({ message }),
     console: { error() {}, log() {} },

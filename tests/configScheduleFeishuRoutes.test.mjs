@@ -43,7 +43,8 @@ function fixture(page, env) {
   let reply = { sta: 0, data: [] };
   api.service.defaults.adapter = async config => {
     calls.push({ ...config, data: typeof config.data === 'string' ? JSON.parse(config.data) : config.data });
-    return { config, status: 200, data: reply };
+    const data = typeof reply === 'function' ? await reply(config) : reply;
+    return { config, status: 200, data };
   };
   const payload = { plugin_type: 'profile_fetch', base_id: 'base', target_table_id: 'target', write_mode: 'append',
     field_mappings: [{ source_key: 'title', target_field_id: 'mapped' }], snapshot: { original: true }, schedule: { enabled: true } };
@@ -57,12 +58,25 @@ function fixture(page, env) {
     ElMessage: notice => notices.push(notice), console: { error() {} },
   };
   const evaluate = node => new Function(...Object.keys(bindings), `return (${ast.source.slice(node.start, node.end)});`)(...Object.values(bindings));
-  for (const name of ['TASK_PLUGIN_TYPE', 'TABLE_CONFIG_API_PATH', 'TABLE_CONFIGS_API_PATH', 'TASK_API_PATH', 'parseTaskList']) {
+  for (const name of [
+    'TASK_PLUGIN_TYPE', 'TABLE_CONFIG_API_PATH', 'TABLE_CONFIGS_API_PATH', 'TASK_API_PATH',
+    'parseTaskList', 'pendingTaskRequests', 'excludeTaskFromPendingRequests',
+  ]) {
     const node = ast.declarations.find(node => node.id.name === name)?.init;
     if (node) bindings[name] = evaluate(node);
   }
   const invoke = node => new Function(...Object.keys(bindings), `return (async () => (${ast.source.slice(node.start, node.end)}))();`)(...Object.values(bindings));
-  return { ...ast, calls, notices, bindings, payload, evaluate, invoke, setReply: data => { reply = data; } };
+  const holdReply = () => {
+    let release, markStarted;
+    const response = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { markStarted = resolve; });
+    reply = () => {
+      markStarted();
+      return response;
+    };
+    return { started, release };
+  };
+  return { ...ast, calls, notices, bindings, payload, evaluate, invoke, holdReply, setReply: data => { reply = data; } };
 }
 
 for (const [page, count] of [...pages, ['useToolOutputConfig', 1]]) {
@@ -131,5 +145,104 @@ for (const page of ['ProfileFetch', 'BloggerInfoFetch', 'VideoDataFetch']) {
     assert.deepEqual(f.bindings.taskList.value, []);
     assert.match(f.notices.at(-1).message, /任务管理暂不可用/);
     assert.equal(f.bindings.taskListLoading.value, false);
+  });
+
+  test(`${page}启停只移除已确认不存在的任务`, async () => {
+    const f = fixture(page, environments[0][1]);
+    const task = { id: 'deleted-task', enabled: true };
+    const otherTask = { id: 'other-task', enabled: false };
+    f.bindings.taskList.value = [task, otherTask];
+    const toggle = f.evaluate(f.declarations.find(node => node.id.name === 'toggleTaskStatus').init);
+
+    f.setReply({ sta: -1, msg: '任务配置已更新，请刷新后重试', data: {} });
+    await toggle(task);
+    assert.deepEqual(f.bindings.taskList.value, [task, otherTask]);
+    assert.equal(f.notices.at(-1).message, '任务配置已更新，请刷新后重试');
+
+    f.setReply({ sta: -1, msg: '任务不存在', data: {} });
+    await toggle(task);
+    assert.deepEqual(f.bindings.taskList.value, [otherTask]);
+    assert.deepEqual(f.notices.map(({ type }) => type), ['error', 'error']);
+    assert.equal(f.notices.at(-1).message, '任务不存在');
+    assert.deepEqual(f.calls.map(({ method }) => method), ['post', 'post']);
+  });
+
+  test(`${page}在途列表返回后不会恢复已确认不存在的任务`, async () => {
+    const f = fixture(page, environments[0][1]);
+    const task = { id: 'deleted-task', enabled: true };
+    const otherTask = { id: 'other-task', enabled: false };
+    f.bindings.taskList.value = [task, otherTask];
+    const load = f.evaluate(f.declarations.find(node => node.id.name === 'loadTaskList').init);
+    const toggle = f.evaluate(f.declarations.find(node => node.id.name === 'toggleTaskStatus').init);
+    const finishReads = [];
+    let markReadsStarted;
+    const readsStarted = new Promise(resolve => { markReadsStarted = resolve; });
+    f.setReply(({ method }) => {
+      if (method === 'post') return { sta: -1, msg: '任务不存在', data: {} };
+      return new Promise(resolve => {
+        finishReads.push(resolve);
+        if (finishReads.length === 2) markReadsStarted();
+      });
+    });
+
+    const reads = [load(), load()];
+    await readsStarted;
+    await toggle(task);
+    assert.deepEqual(f.bindings.taskList.value, [otherTask]);
+
+    const updatedOtherTask = { ...otherTask, enabled: true };
+    for (const index of [1, 0]) {
+      finishReads[index]({ sta: 0, data: [task, updatedOtherTask] });
+      await reads[index];
+      assert.deepEqual(f.bindings.taskList.value, [updatedOtherTask]);
+    }
+    assert.deepEqual(f.calls.map(({ method }) => method), ['get', 'get', 'post']);
+  });
+
+  test(`${page}任务移除后迟到的启停成功不弹提示`, async () => {
+    const f = fixture(page, environments[0][1]);
+    const task = { id: 'deleted-task', enabled: true };
+    const otherTask = { id: 'other-task', enabled: false };
+    f.bindings.taskList.value = [task, otherTask];
+    f.bindings.updateTaskInList = f.evaluate(f.declarations.find(node => node.id.name === 'updateTaskInList').init);
+    const toggle = f.evaluate(f.declarations.find(node => node.id.name === 'toggleTaskStatus').init);
+    const first = f.holdReply();
+
+    const firstToggle = toggle(task);
+    await first.started;
+    f.setReply({ sta: -1, msg: '任务不存在', data: {} });
+    await toggle(task);
+    first.release({ sta: 0, msg: 'ok', data: { ...task, enabled: false } });
+    await firstToggle;
+    assert.deepEqual(f.bindings.taskList.value, [otherTask]);
+    assert.deepEqual(f.notices.map(({ type, message }) => [type, message]), [['error', '任务不存在']]);
+
+    const updatedOtherTask = { ...otherTask, enabled: true };
+    f.setReply({ sta: 0, msg: 'ok', data: updatedOtherTask });
+    await toggle(otherTask);
+    assert.deepEqual(f.bindings.taskList.value, [updatedOtherTask]);
+    assert.equal(f.notices.at(-1).type, 'success');
+  });
+
+  test(`${page}列表读取失败不吞掉启停成功提示`, async () => {
+    const f = fixture(page, environments[0][1]);
+    const task = { id: 'existing-task', enabled: true };
+    f.bindings.taskList.value = [task];
+    f.bindings.updateTaskInList = f.evaluate(f.declarations.find(node => node.id.name === 'updateTaskInList').init);
+    const toggle = f.evaluate(f.declarations.find(node => node.id.name === 'toggleTaskStatus').init);
+    const load = f.evaluate(f.declarations.find(node => node.id.name === 'loadTaskList').init);
+    const pending = f.holdReply();
+
+    const change = toggle(task);
+    await pending.started;
+    f.setReply({ sta: -101, msg: '获取定时任务失败', data: {} });
+    await load();
+    pending.release({ sta: 0, msg: 'ok', data: { ...task, enabled: false } });
+    await change;
+
+    assert.deepEqual(f.bindings.taskList.value, []);
+    assert.deepEqual(f.notices.map(({ type, message }) => [type, message]), [
+      ['error', '获取定时任务失败'], ['success', '任务状态已更新'],
+    ]);
   });
 }

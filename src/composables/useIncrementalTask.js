@@ -9,6 +9,7 @@ const CHECKPOINT_FIELDS = [
   ['sourceSnapshot', 'manualUrls'],
   ['appendState', 'knownRecordIds'],
   ['formData', 'keyword'],
+  ['resultSnapshot', 'items'],
 ];
 const checkpointBytes = value => new TextEncoder().encode(JSON.stringify(value)).length;
 const partKeys = ({ prefix, count }) => Array.from({ length: count }, (_, index) => `${prefix}:${index}`);

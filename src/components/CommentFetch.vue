@@ -2,7 +2,8 @@
 import TaskExecutionResult from './TaskExecutionResult.vue';
 import { buildTaskExecutionResult } from '../utils/taskExecutionResult.mjs';
 import { nextTableName } from '../utils/tableNames.mjs';
-import { parseManualUrls } from '../utils/sourceLinks.mjs';
+import { createDramaCommentFields, getDramaCommentEntry } from '../utils/dramaFields.mjs';
+import { parseManualUrls, extractCellLink } from '../utils/sourceLinks.mjs';
 import { readRecordIds, readUniqueSourceLinks } from '../utils/sourceTableRows.mjs';
 import { getPendingWriteLimit, matchWrittenAppendRows, readTableRecords } from '../utils/taskWriteState.mjs';
 import { resolveWritableField } from "../utils/tableFields.js";
@@ -21,15 +22,17 @@ const latestExecutionResult = ref(null);
 
 const props = defineProps({
   api_key: String,
+  dramaScope: { type: String, default: '' },
 })
 
-const TASK_PLUGIN_TYPE = 'comment_fetch';
+const dramaEntry = getDramaCommentEntry(props.dramaScope);
+const TASK_PLUGIN_TYPE = dramaEntry.pluginType;
 const TABLE_CONFIG_API_PATH = buildFeishuApiPath('/v1/feishu/profile-fetch/table-output-config');
 const TABLE_CONFIGS_API_PATH = buildFeishuApiPath('/v1/feishu/profile-fetch/table-output-configs');
 
 let note_timer = null;
 const formData = ref({
-  mode: 'table',
+  mode: props.dramaScope ? 'manual' : 'table',
   radio: 1,
   manualUrls: "",
   noteLinkFieldId: '',
@@ -72,8 +75,8 @@ const profileProgress = ref({ text: "", done: false });
 let page = 1;
 const page_size = 20;
 let total = 0;
-const FIELD_SELECTION_STORAGE_KEY = 'comment_fetch_selected_fields_v1';
-const STREAM_TASK_STORAGE_KEY = 'comment_fetch_stream_task_v1';
+const FIELD_SELECTION_STORAGE_KEY = dramaEntry.fieldSelectionKey;
+const STREAM_TASK_STORAGE_KEY = dramaEntry.taskStorageKey;
 const RESULT_BATCH_SIZE = 20;
 const selectedFieldKeys = ref([]);
 const fieldSelectionReady = ref(false);
@@ -112,6 +115,12 @@ const FIELD_CONFIG = [
   { key: "reply_comment_total", name: "回复数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => ["facebook", "dewu"].includes(item?.social_type) && item?.reply_comment_total == null ? null : Number(item?.reply_comment_total) || 0 },
   { key: "t_create", name: "评论时间", type: FieldType.DateTime, defaultSelected: true, dateFormat: DateFormatter.DATE_TIME, getValue: (item) => (item?.t_create == null || item.t_create === '' ? null : item.t_create * 1000) },
 ];
+if (props.dramaScope) FIELD_CONFIG.splice(0, FIELD_CONFIG.length,
+  ...createDramaCommentFields(props.dramaScope, { FieldType, NumberFormatter, DateFormatter }));
+// 旧任务按原字段快照写完；不向新任务的字段选择和映射入口暴露已移除字段。
+const RECOVERY_DRAMA_FIELD_CONFIG = props.dramaScope
+  ? createDramaCommentFields(props.dramaScope, { FieldType, NumberFormatter, DateFormatter }, { includeLegacyFields: true })
+  : null;
 const FIELD_TYPE_NAME = {
   [FieldType.Text]: '文本',
   [FieldType.Number]: '数字',
@@ -246,7 +255,8 @@ const getDefaultSelectedFieldKeys = () => FIELD_CONFIG
 
 const getActiveFieldConfigs = (keys = selectedFieldKeys.value) => {
   const selectedKeySet = new Set(keys);
-  return FIELD_CONFIG.filter(field => field.required || selectedKeySet.has(field.key));
+  const configs = props.dramaScope ? RECOVERY_DRAMA_FIELD_CONFIG : FIELD_CONFIG;
+  return configs.filter(field => field.required || selectedKeySet.has(field.key));
 };
 
 const getMappingSourceFields = (index) => {
@@ -438,7 +448,9 @@ const applyTableOutputConfig = async (tableId) => {
   const config = tableConfigSaves.get(tableId)?.config || tableOutputConfigs.value[tableId];
   formData.value.writeMode = config?.write_mode || 'upsert';
   mappingDraft.value = Array.isArray(config?.field_mappings)
-    ? config.field_mappings.map(item => ({ ...item }))
+    ? config.field_mappings
+      .filter(item => !props.dramaScope || FIELD_CONFIG.some(field => field.key === item.source_key))
+      .map(item => ({ ...item }))
     : [];
   const loading = loadTargetFieldOptions(tableId);
   const readId = targetFieldReadId;
@@ -531,8 +543,16 @@ const handleLinkFieldDropdownVisibleChange = (visible) => {
 const getRecordIdListByScope = (table, scope, rowCount) =>
   readRecordIds(table, scope, rowCount, ElMessage);
 
-const getNoteUrlsByFieldId = (table, recordIds, fieldId) =>
-  readUniqueSourceLinks(table, recordIds, fieldId);
+const getNoteUrlsByFieldId = async (table, recordIds, fieldId) => {
+  if (!props.dramaScope) return readUniqueSourceLinks(table, recordIds, fieldId);
+  const field = await table.getFieldById(fieldId);
+  const inputs = [];
+  for (const recordId of recordIds) {
+    const value = extractCellLink(await field.getValue(recordId));
+    if (value) inputs.push(...parseManualUrls(value));
+  }
+  return [...new Set(inputs)];
+};
 
 watch(
   () => formData.value.radio,
@@ -611,7 +631,7 @@ const createAndWriteData = async (list, type, task_id, targetTableId = "", optio
 
     let resolvedTargetTableId = targetTableId;
     if (!type && !resolvedTargetTableId) {
-      const tableName = '社媒评论加载工具';
+      const tableName = options.tableName || '社媒评论加载工具';
       options.onProgress?.('正在创建评论目标表...');
       const { tableId } = await createSequentialTable(tableName, options.assertActive);
       options.assertActive?.();
@@ -875,6 +895,7 @@ const commentStreamTask = useIncrementalTask({
     if (reconcile) showFieldProgress('正在按评论ID核对已写入结果...');
     const result = await createAndWriteData(items, task.targetTableId ? 'stream' : '', task.taskId, task.targetTableId || '', {
       stopAfterCurrentBatch: true,
+      ...(task.dramaScope ? { tableName: task.dramaScope === 'series' ? '红果整剧剧评' : '红果单集评论' } : {}),
       writeMode: task.writeMode || 'upsert',
       reconcile, appendState,
       onBeforeWrite: async () => {
@@ -972,6 +993,7 @@ const resumeCommentTask = async (endMissingTarget = false, expectedTask) => {
   try {
     if (componentUnmounted) return;
     const resumed = await commentStreamTask.resume((task) => {
+      if ((task.dramaScope || '') !== (props.dramaScope || '')) throw new Error('任务与当前评论入口不匹配，请返回原入口恢复');
       fallbackEndAction = null;
       hasRecoverableTask.value = true;
       activeCommentTaskId.value = task.taskId;
@@ -1043,6 +1065,7 @@ const postNoteTask = async (targetTableId = "", urlText = "", extraPayload = {})
       data: {
         url: urlText,
         ...extraPayload,
+        ...(props.dramaScope ? { social_type: 'hongguo', hongguo_comment_scope: props.dramaScope, sort_type: 'default' } : {}),
         selected_field_keys: fields,
       },
     });
@@ -1051,6 +1074,7 @@ const postNoteTask = async (targetTableId = "", urlText = "", extraPayload = {})
     const data = res.data;
     return {
       taskId: data.task_id,
+      ...(props.dramaScope ? { dramaScope: props.dramaScope } : {}),
       targetTableId,
       pendingCommentWrite: false,
       selectedFieldKeys: fields,
@@ -1226,11 +1250,11 @@ watch(selectedFieldKeys, (keys) => {
           <polyline points="15 18 9 12 15 6"></polyline>
         </svg>
       </span>
-      <span class="sub-page-title">评论列表获取</span>
+      <span class="sub-page-title">{{ dramaEntry.title }}</span>
     </div>
     <div class="form-card">
       <div class="section-heading"><span class="section-step">1</span><span>获取设置</span></div>
-      <div class="group-label">作品链接来源</div>
+      <div class="group-label">{{ dramaEntry.inputLabel }}来源</div>
       <el-radio-group v-model="formData.mode" class="radio-block source-mode-radio" :disabled="loading || isSubmitting">
         <el-radio value="table">从表格选取</el-radio>
         <el-radio value="manual">手动输入</el-radio>
@@ -1239,9 +1263,9 @@ watch(selectedFieldKeys, (keys) => {
         <template v-if="formData.mode === 'table'">
           <el-form-item>
             <div slot="label" class="c-label">
-              作品链接
+              {{ dramaEntry.inputLabel }}
               <el-tooltip effect="dark" placement="top">
-                <template #content>支持多条作品链接，<br />可换行或逗号分隔</template>
+                <template #content>支持多条{{ dramaEntry.inputLabel }}，<br />可换行或逗号分隔</template>
                 <img src="https://cdn.zhinizhushou.com/material/20250826/45c287c837d7c34626a8f441264db162.png"
                   class="help-icon" />
               </el-tooltip>
@@ -1303,9 +1327,9 @@ watch(selectedFieldKeys, (keys) => {
         <template v-else>
           <el-form-item>
             <div slot="label" class="c-label">
-              作品链接
+              {{ dramaEntry.inputLabel }}
               <el-tooltip effect="dark" placement="top">
-                <template #content>支持多条作品链接，<br />可换行或逗号分隔</template>
+                <template #content>支持多条{{ dramaEntry.inputLabel }}，<br />可换行或逗号分隔</template>
                 <img src="https://cdn.zhinizhushou.com/material/20250826/45c287c837d7c34626a8f441264db162.png"
                   class="help-icon" />
               </el-tooltip>
@@ -1315,7 +1339,7 @@ watch(selectedFieldKeys, (keys) => {
               type="textarea"
               :rows="4"
               class="c-input"
-              placeholder="请输入作品链接，支持批量输入（多个链接请换行或用逗号分隔）"
+              :placeholder="`请输入${dramaEntry.inputLabel}，多个输入请换行或用逗号分隔`"
             />
           </el-form-item>
         </template>
@@ -1356,7 +1380,8 @@ watch(selectedFieldKeys, (keys) => {
             </el-radio>
           </el-radio-group>
         </el-form-item>
-        <el-form-item label="">
+        <p v-if="props.dramaScope" class="comment-sort-help">{{ props.dramaScope === 'series' ? '仅获取整剧剧评及其回复，不包含各单集评论。' : '仅获取指定单集评论及其回复；整剧链接不能代替单集ID。' }}每条主评论的回复最多获取50页。</p>
+        <el-form-item v-if="!props.dramaScope" label="">
           <div class="field-stack">
             <div class="c-label">评论排序</div>
             <el-select v-model="formData.sortType" aria-label="评论排序" aria-describedby="comment-sort-help" style="width: 100%">

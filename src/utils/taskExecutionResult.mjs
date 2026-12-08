@@ -2,6 +2,7 @@ const count = value => value !== '' && value != null && Number.isFinite(Number(v
 export const taskResultErrorText = error => String(error?.response?.data?.msg || error?.msg || error?.message || error || '未返回具体原因');
 const kinds = {
   keyword: ['页', '作品'], bloggerSearch: ['页', '作者'], productSearch: ['页', '商品'],
+  dramaSearch: ['页', '短剧'], dramaDetail: ['部剧', '短剧数据'],
   comment: ['个作品', '评论'], series: ['位作者', '短剧'], productReview: ['个商品', '商品评价'],
 };
 export const taskResultFailedItems = items => (Array.isArray(items) ? items : [])
@@ -13,7 +14,7 @@ export function buildTaskExecutionResult(source = {}, task = {}, { kind = 'keywo
   source ||= {};
   task ||= {};
   const [unit, outputUnit] = kinds[kind] || kinds.keyword;
-  const requestFailures = ['bloggerSearch', 'productSearch'].includes(kind);
+  const requestFailures = ['bloggerSearch', 'productSearch', 'dramaSearch'].includes(kind);
   const succeeded = count(source.succeeded ?? source.succeeded_urls ?? source.succeeded_pages);
   const failed = count(requestFailures ? source.failed_request_count ?? source.failed : source.failed ?? source.failed_urls ?? source.failed_pages);
   const processed = count(source.processed ?? source.processed_urls ?? source.processed_pages);
@@ -23,7 +24,7 @@ export function buildTaskExecutionResult(source = {}, task = {}, { kind = 'keywo
   if (failed !== undefined) stats.push({ label: requestFailures ? '失败请求' : '失败', value: failed, unit: requestFailures ? '次' : unit, ...(failed ? { tone: 'warning' } : {}) });
   if (succeeded === undefined && processed !== undefined) stats.push({ label: '已处理', value: processed, unit });
   // 搜索 total 是页数上限；提前耗尽结果也会正常完成，不能推算未完成页数。
-  const pageLimit = ['keyword', 'bloggerSearch', 'productSearch'].includes(kind);
+  const pageLimit = ['keyword', 'bloggerSearch', 'productSearch', 'dramaSearch'].includes(kind);
   const unfinished = !pageLimit && total !== undefined && processed !== undefined ? Math.max(0, total - processed) : undefined;
   if (unfinished) stats.push({ label: '未完成', value: unfinished, unit });
   const code = Number(source.status);

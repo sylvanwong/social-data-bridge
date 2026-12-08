@@ -5,6 +5,7 @@ import { ref, computed, onMounted, onBeforeUnmount } from "vue";
 import ProfileFetch from './ProfileFetch.vue'
 import KeywordSearch from './KeywordSearch.vue'
 import ProductSearch from './ProductSearch.vue'
+import DramaDataFetch from './DramaDataFetch.vue'
 import BloggerSearch from './BloggerSearch.vue'
 import CommentFetch from './CommentFetch.vue'
 import ProductReviewFetch from './ProductReviewFetch.vue'
@@ -192,6 +193,8 @@ const fetchPlatformConfig = async (name, fallbackOptions = [], isCurrent = () =>
           :aria-pressed="currentCategory === 'products'"
           @click="currentCategory = 'products'"
         >电商数据</button>
+        <button type="button" class="category-tab" :class="{ active: currentCategory === 'drama' }"
+          :aria-pressed="currentCategory === 'drama'" @click="currentCategory = 'drama'">短剧数据</button>
       </div>
       <div v-if="currentCategory === 'works'" class="cards-grid">
         <button type="button" class="arco-card" :disabled="api_key_saving" @click="openPage('video')">
@@ -312,7 +315,7 @@ const fetchPlatformConfig = async (name, fallbackOptions = [], isCurrent = () =>
           <span class="func-name">搜索推荐词</span>
         </button>
       </div>
-      <div v-else class="cards-grid">
+      <div v-else-if="currentCategory === 'products'" class="cards-grid">
         <button type="button" class="arco-card" :disabled="api_key_saving" @click="openPage('productSearch')">
           <div class="func-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="10" cy="10" r="6" /><path d="m15 15 6 6M7 10h6M10 7v6" /></svg></div>
           <span class="func-name">商品搜索</span>
@@ -334,6 +337,17 @@ const fetchPlatformConfig = async (name, fallbackOptions = [], isCurrent = () =>
             </svg>
           </div>
           <span class="func-name">商品评价</span>
+        </button>
+      </div>
+      <div v-else class="cards-grid">
+        <button v-for="entry in [
+          { page: 'dramaSearch', title: '短剧搜索' },
+          { page: 'dramaDetail', title: '剧集详情' },
+          { page: 'dramaSeriesComments', title: '整剧剧评' },
+          { page: 'dramaVideoComments', title: '单集评论' },
+        ]" :key="entry.page" type="button" class="arco-card" :disabled="api_key_saving" @click="openPage(entry.page)">
+          <div class="func-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m10 8 6 4-6 4z" /></svg></div>
+          <span class="func-name">{{ entry.title }}</span>
         </button>
       </div>
     </div>
@@ -364,6 +378,11 @@ const fetchPlatformConfig = async (name, fallbackOptions = [], isCurrent = () =>
 
   <!-- 二级页面：作品评论 -->
   <CommentFetch v-if="currentPage === 'comment'" :api_key="api_key" @back="currentPage = 'home'" />
+
+  <DramaDataFetch v-if="currentPage === 'dramaSearch'" mode="search" :api_key="api_key" @back="currentPage = 'home'" />
+  <DramaDataFetch v-if="currentPage === 'dramaDetail'" mode="detail" :api_key="api_key" @back="currentPage = 'home'" />
+  <CommentFetch v-if="currentPage === 'dramaSeriesComments'" key="drama-series" drama-scope="series" :api_key="api_key" @back="currentPage = 'home'" />
+  <CommentFetch v-if="currentPage === 'dramaVideoComments'" key="drama-video" drama-scope="video" :api_key="api_key" @back="currentPage = 'home'" />
 
   <ProductSearch v-if="currentPage === 'productSearch'" :api_key="api_key" @back="currentPage = 'home'" />
 

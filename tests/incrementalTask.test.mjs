@@ -1638,3 +1638,23 @@ test('保存写前进度返回 false 时暂停，不能继续新增或覆盖上�
   assert.equal(h.saved().cursor, '');
   assert.match(h.errors[0]?.message, /保存任务进度失败.*飞书未保存任务进度/);
 });
+
+
+test('短剧详情大结果分块后跨实例恢复原始单集，不重新取数', async () => {
+  const h = harness({ getResults: async () => ({ items: [] }), getStatus: async () => ({ status: 0 }) });
+  const resultSnapshot = { items: Array.from({ length: 1800 }, (_, index) => ({ video_id: String(900000 + index), title: '单集标题'.repeat(15) })) };
+  try {
+    await h.task.saveForResume({ taskId: 'large-detail', resultSnapshot });
+    assert.deepEqual(h.errors, []);
+    const saved = await h.bitable.bridge.getData('test');
+    assert.ok(saved.checkpointParts.resultSnapshot.count > 1);
+    assert.equal(saved.resultSnapshot.items, undefined);
+    h.task.stop();
+    const next = h.create({ storageKey: 'test', getStatus: async () => ({ status: 0 }), getResults: async () => ({ items: [] }) });
+    try {
+      let restored;
+      assert.equal(await next.resume(task => { restored = task.resultSnapshot; }), true);
+      assert.deepEqual(restored, resultSnapshot);
+    } finally { next.stop(); }
+  } finally { h.task.stop(); }
+});
