@@ -38,7 +38,7 @@ function mountTask(t, [page, engineName, cancelName, resumeName], options = {}) 
     'submitting', 'isSubmitting', 'cancelling', 'isCancelling', 'clearing', 'taskId',
     'activeKeywordTaskId', 'activeProfileTaskId', 'activeCommentTaskId', 'activeSeriesTaskId',
     'hasRecoverableTask', 'requiresReopen', 'recoveryRequiresReopen', 'componentUnmounted',
-    'pausedWriteCount', 'activeStreamTask', 'activeSeriesTask', 'feedback', 'latestProfileResult', 'profileRetry', 'dramaEntry', 'storageKey', 'STREAM_TASK_STORAGE_KEY',
+    'pausedWriteCount', 'activeStreamTask', 'activeSeriesTask', 'feedback', 'latestProfileResult', 'originalSettings', 'profileRetry', 'dramaEntry', 'storageKey', 'STREAM_TASK_STORAGE_KEY',
     'TASK_TOAST_SUFFIX', 'STREAM_RESULT_LIMIT', 'RESULT_BATCH_SIZE', 'listPageSize', 'normalizeCommentId',
     'showToast', 'hideToast', 'showCompletionToast', 'finishToast', 'showErrorMsg',
     'showFieldProgress', 'showProfileFieldProgress', 'getStreamProgressText',
@@ -471,7 +471,7 @@ test('作者作品只有本批确认未落笔时可继续写入，使用原游�
   await poll();
   assert.equal(state.taskActionState.value, 'idle');
   const result = state.latestProfileResult.value;
-  assert.equal(result.executionDurationSeconds, Math.floor((Date.parse(result.finishedAt) - executionStartedAt) / 1000));
+  assert.equal(result.executionDurationSeconds, null, '恢复任务无法确认暂停耗时');
 });
 
 test('作者作品写入请求发出后失败，待核对数量未知，只提供原任务恢复', async t => {

@@ -11,9 +11,9 @@ import { loadRequestModule } from './helpers/requestService.mjs';
 for (const [page, handler, engineName] of [['KeywordSearch', 'postSearchTask', 'keywordStreamTask'], ['BloggerSearch', 'submit', 'searchTask']]) {
   test(`${page}: creating HTTP keeps original output target, fields and mode`, async () => {
     const source = parse(fs.readFileSync(new URL(`../src/components/${page}.vue`, import.meta.url), 'utf8')).descriptor.scriptSetup.content;
-    const node = parseJS(source, { sourceType: 'module' }).program.body
-      .filter(node => node.type === 'VariableDeclaration').flatMap(node => node.declarations)
-      .find(node => node.id.name === handler).init;
+    const declarations = parseJS(source, { sourceType: 'module' }).program.body
+      .filter(node => node.type === 'VariableDeclaration').flatMap(node => node.declarations);
+    const node = declarations.find(node => node.id.name === handler).init;
     const form = { value: { social_type: 'xhs', keyword: 'test', radio: 2, table_id: 'original-table', writeMode: 'upsert', rangeType: 'all', workFetchRange: { type: 'all' } } };
     const fields = { value: ['user_id'] }, mappings = { value: [{ source_key: 'user_id', target_field_id: 'original-field' }] };
     let finishRequest, saved;
@@ -32,6 +32,12 @@ for (const [page, handler, engineName] of [['KeywordSearch', 'postSearchTask', '
       }, showErrorMsg: message => assert.fail(message),
     };
     bindings.feishuRequest = config => bindings.request(config);
+    if (page === 'KeywordSearch') {
+      for (const name of ['keywordTaskApiPath', 'sendKeywordRequest']) {
+        const helper = declarations.find(n => n.id.name === name).init;
+        bindings[name] = new Function(...Object.keys(bindings), `return (${source.slice(helper.start, helper.end)});`)(...Object.values(bindings));
+      }
+    }
     const submit = new Function(...Object.keys(bindings), `return (${source.slice(node.start, node.end)});`)(...Object.values(bindings));
     const pending = submit('original-table');
     await new Promise(resolve => setImmediate(resolve));

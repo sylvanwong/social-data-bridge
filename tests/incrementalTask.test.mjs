@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { taskProgressView } from './helpers/taskStorage.mjs';
+import { mockTabStorage, taskProgressView } from './helpers/taskStorage.mjs';
 
 function harness(options = {}) {
   const records = {};
@@ -921,6 +921,31 @@ for (const timeOut of [false, true]) {
   });
 }
 
+test('重进时原提交仍在等待，随后超时也要先查回执，保留原设置且不自动重发', async () => {
+  const sent = Promise.withResolvers(), response = Promise.withResolvers();
+  const queried = [];
+  const options = {
+    storageKey: 'test',
+    lookupSubmission: async params => { queried.push(params); return { submission_state: 'rejected' }; },
+    resubmit: () => assert.fail('重进不能自动重发'),
+  };
+  const h = harness(options);
+  const submitting = h.task.submit(params => {
+    sent.resolve(params);
+    return response.promise;
+  }, null, false, { targetTableId: 'original' }, { keyword: 'A' }, 'settings-A');
+  const original = await sent.promise;
+  h.task.stop();
+  const next = h.create(options);
+  const restoring = next.resume();
+  response.reject(new Error('timeout'));
+  await submitting;
+  await assert.rejects(restoring, error => error.startUnknown &&
+    error.startSnapshot.targetTableId === 'original' && error.startSettings === 'settings-A');
+  assert.deepEqual(queried, [original]);
+  assert.deepEqual(h.errors, []);
+});
+
 test('提交成功身份在页面卸载后仍保存，新页面等待后恢复同一任务', async () => {
   const h = harness(); let release;
   const submitting = h.task.submit(() => new Promise(resolve => { release = resolve; }));
@@ -1657,4 +1682,656 @@ test('短剧详情大结果分块后跨实例恢复原始单集，不重新取�
       assert.deepEqual(restored, resultSnapshot);
     } finally { next.stop(); }
   } finally { h.task.stop(); }
+});
+
+async function pausedForSwitch(options = {}) {
+  const status = { status: 1 };
+  const h = harness({
+    getStatus: async () => status,
+    isTerminal: data => [1, 2, 3].includes(data.status),
+    getResults: async task => {
+      if (task.taskId === 'old') throw Object.assign(new Error('读取失败'), { stopPolling: true });
+      return { items: [] };
+    },
+    ...options,
+  });
+  await h.task.start({ taskId: 'old', targetTableId: 'table-A', cursor: 'old-cursor', writtenCount: 12 });
+  assert.equal(h.task.getActiveTask(), null);
+  assert.equal(h.errors.length, 1);
+  return { ...h, status };
+}
+
+test('切换任务只在新任务受理后标记旧任务结束，拒绝受理时仍可恢复旧进度', async () => {
+  const h = await pausedForSwitch();
+  const original = structuredClone(h.saved());
+  const marker = 'test:progress:base:old:0:finished';
+  await assert.rejects(h.task.submit(async () => { throw new Error('积分不足'); }, undefined, true), /积分不足/);
+  assert.deepEqual(h.saved(), original);
+  assert.equal(await h.bitable.bridge.getData(marker), null);
+  let restored;
+  await h.task.submit(async () => {
+    assert.deepEqual(h.saved(), original);
+    assert.equal(await h.bitable.bridge.getData(marker), null);
+    return { taskId: 'new', targetTableId: 'table-B' };
+  }, task => { restored = task; }, true);
+  assert.equal(restored.taskId, 'new');
+  assert.equal(restored.targetTableId, 'table-B');
+  assert.equal(restored.writtenCount, 0);
+  assert.equal(restored.cursor, '');
+  assert.equal((await h.bitable.bridge.getData(marker)).finished, true);
+});
+
+test('未确认停止时禁止再采集，停止请求仅针对原任务', async () => {
+  const stopped = [];
+  const h = await pausedForSwitch({ requestStop: async task => {
+    stopped.push(task.taskId);
+    return { status: 0, cancel_requested: true };
+  } });
+  h.status.status = 0;
+  await assert.rejects(h.task.submit(() => assert.fail('不应重复启动'), undefined, true), /无法确认任务状态/);
+  assert.deepEqual(stopped, ['old']);
+  assert.equal(h.saved().taskId, 'old');
+});
+
+test('其他窗口接管恢复入口后，不停止新任务，不覆盖其快照', async () => {
+  const h = await pausedForSwitch({ requestStop: async () => assert.fail('不应停止其他窗口任务') });
+  const other = { baseId: 'base', taskId: 'other', targetTableId: 'table-A' };
+  await h.bitable.bridge.setData('test', other);
+  await assert.rejects(h.task.submit(() => assert.fail('不应提交'), undefined, true), /进度已变化/);
+  assert.deepEqual(h.saved(), other);
+});
+
+test('停止回执仍在处理中，重新查询确认已停止后才按新任务执行', async () => {
+  let state = 1;
+  const calls = [];
+  const h = await pausedForSwitch({
+    getStatus: async task => {
+      calls.push(['query', task.taskId]);
+      return { status: state, task_id: task.taskId };
+    },
+    requestStop: async task => {
+      calls.push(['stop', task.taskId]);
+      state = 3;
+      return { status: 0, cancel_requested: true };
+    },
+  });
+  calls.length = 0;
+  state = 0;
+  await h.task.submit(async () => {
+    calls.push(['create', 'new']);
+    return { taskId: 'new', targetTableId: 'table-B' };
+  }, undefined, true);
+  assert.deepEqual(calls, [['query', 'old'], ['stop', 'old'], ['query', 'old'], ['create', 'new'], ['query', 'new']]);
+});
+
+test('恢复新任务时补存切换标记，无须再次创建任务', async () => {
+  const h = await pausedForSwitch();
+  const save = h.bitable.bridge.setData;
+  let calls = 0, reject = true;
+  h.bitable.bridge.setData = async (key, value) => {
+    if (reject && key.endsWith('old:0:finished')) return false;
+    return save(key, value);
+  };
+  await h.task.submit(async () => {
+    calls++;
+    return { taskId: 'new', targetTableId: 'table-B' };
+  }, undefined, true);
+  assert.equal(h.saved().taskId, 'old');
+  assert.equal(h.errors.at(-1).taskCreated, true);
+  reject = false;
+  let restored;
+  assert.equal(await h.task.resume(task => { restored = task; }), true);
+  assert.equal(restored.taskId, 'new');
+  assert.equal(calls, 1);
+});
+
+test('启动回执丢失后，重新查询只取原编号，恢复提交时的表格和字段', async () => {
+  const snapshot = { targetTableId: 'first', selectedFieldKeys: ['title'], formData: { keyword: '原输入' } };
+  let submitted, calls = 0;
+  const h = harness({
+    lookupSubmission: async params => {
+      assert.deepEqual(params, submitted);
+      if (++calls === 1) return { submission_state: 'pending' };
+      return { submission_state: 'accepted', task_id: 'original' };
+    },
+  });
+  await h.task.submit(async params => {
+    submitted = params;
+    throw new Error('timeout');
+  }, undefined, false, snapshot);
+  assert.match(submitted.submission_id, /^[a-f0-9]{32}$/);
+  assert.equal(h.errors.at(-1).startUnknown, true);
+  snapshot.formData.keyword = '新输入';
+  snapshot.targetTableId = 'edited';
+  await assert.rejects(h.task.resume(), error => error.startUnknown);
+  let restored;
+  assert.equal(await h.task.resume(task => { restored = task; }), true);
+  assert.equal(restored.taskId, 'original');
+  assert.equal(restored.targetTableId, 'first');
+  assert.equal(restored.formData.keyword, '原输入');
+  assert.equal(snapshot.formData.keyword, '新输入');
+  assert.deepEqual(h.calls, ['write']);
+  assert.equal(calls, 2);
+});
+
+test('启动结果未知时开始新任务，关联原请求，拒绝后仍可查原请求', async () => {
+  const snapshot = { targetTableId: 'first' };
+  const h = harness({ lookupSubmission: async () => ({ submission_state: 'unknown' }) });
+  let prior;
+  await h.task.submit(async params => { prior = params; throw new Error('timeout'); }, undefined, false, snapshot);
+  await assert.rejects(h.task.submit(async params => {
+    assert.equal(params.replaces_submission_id, prior.submission_id);
+    throw Object.assign(new Error('积分不足'), { apiStatus: -1 });
+  }, undefined, true, snapshot), /积分不足/);
+  await assert.rejects(h.task.resume(), error => error.startUnknown);
+  let next;
+  await h.task.submit(async params => {
+    next = params;
+    return { taskId: 'fresh', targetTableId: 'second', receiptAccepted: true };
+  }, undefined, true, { targetTableId: 'second' });
+  assert.equal(next.replaces_submission_id, prior.submission_id);
+  assert.equal(next.submission_client, prior.submission_client);
+  assert.notEqual(next.submission_id, prior.submission_id);
+  assert.deepEqual(h.calls, ['write']);
+});
+
+test('支持回执的任务切换交由服务端处理，不提前调用停止，按任务编号和重试轮次校验', async () => {
+  const h = harness({
+    lookupSubmission: async () => assert.fail('不应查询'),
+    requestStop: async () => assert.fail('不应提前停止'),
+    getResults: async task => {
+      if (task.taskId === 'old') throw Object.assign(new Error('暂停'), { stopPolling: true });
+      return { items: [] };
+    },
+  });
+  let old, next;
+  await h.task.submit(async params => {
+    old = params;
+    return { taskId: 'old', receiptAccepted: true, retryGeneration: 2 };
+  }, undefined, false, {});
+  await h.task.submit(async params => {
+    next = params;
+    return { taskId: 'new', receiptAccepted: true };
+  }, undefined, true, {});
+  assert.equal(next.replaces_task_id, 'old');
+  assert.equal(next.replaces_generation, 2);
+  assert.equal(next.replaces_submission_id, old.submission_id);
+  assert.equal(next.submission_client, old.submission_client);
+});
+
+test('后台已替换原任务时，旧窗口不再取数据或写入', async () => {
+  const h = harness({
+    getStatus: async () => ({ status: 3, superseded: true }),
+    lookupSubmission: async () => assert.fail('不应查询'),
+    getResults: async () => assert.fail('不能读取旧结果'),
+  });
+  await h.task.submit(async () => ({ taskId: 'old', receiptAccepted: true }), undefined, false, {});
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.errors.at(-1).taskEnded, true);
+});
+
+test('连续两次未收到启动结果，第三次切换保留未决请求与最早暂停的任务', async () => {
+  const h = harness({
+    lookupSubmission: async () => assert.fail('不应查询'),
+    getResults: async task => {
+      if (task.taskId === 'old') throw Object.assign(new Error('暂停'), { stopPolling: true });
+      return { items: [] };
+    },
+  });
+  const requests = [];
+  await h.task.submit(async params => {
+    requests.push(params);
+    return { taskId: 'old', receiptAccepted: true };
+  }, undefined, false, {});
+  for (let n = 0; n < 2; n++) {
+    await h.task.submit(async params => { requests.push(params); throw new Error('timeout'); }, undefined, true, {});
+    assert.equal(h.saved().taskId, 'old');
+  }
+  await h.task.submit(async params => {
+    requests.push(params);
+    return { taskId: 'last', receiptAccepted: true };
+  }, undefined, true, {});
+  assert.deepEqual(requests[3].replaces_pending_ids, [requests[2].submission_id, requests[1].submission_id]);
+  assert.equal(requests[3].replaces_task_id, 'old');
+  assert.equal(requests[3].replaces_submission_id, requests[0].submission_id);
+});
+
+test('同源双窗口同时恢复，后取得写入锁的窗口复核游标，不重写首批数据', async t => {
+  const original = Object.getOwnPropertyDescriptor(navigator, 'locks');
+  t.after(() => {
+    if (original) Object.defineProperty(navigator, 'locks', original);
+    else delete navigator.locks;
+  });
+  let queue = Promise.resolve();
+  const queued = Promise.withResolvers(), writing = Promise.withResolvers(), finish = Promise.withResolvers();
+  let locks = 0;
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+    request: (key, run) => {
+      assert.equal(key, 'test:writer:base');
+      if (++locks === 3) queued.resolve();
+      queue = queue.then(run);
+      return queue;
+    },
+  } });
+  let writes = 0;
+  const options = {
+    storageKey: 'test', lookupSubmission: async () => assert.fail('不应查询'),
+    getStatus: async () => ({ status: 0 }),
+    getResults: async () => ({ items: [{ id: 1 }], next_cursor: 'one', has_more: false }),
+    writeBatch: async () => { writes++; writing.resolve(); await finish.promise; },
+  };
+  const h = harness(options);
+  const secondErrors = [];
+  const secondWindow = harness({ ...options, onError: error => secondErrors.push(error) });
+  secondWindow.bitable.bridge = h.bitable.bridge;
+  const other = secondWindow.task;
+  const first = h.task.submit(async () => ({ taskId: 'shared', receiptAccepted: true }), undefined, false, {});
+  await writing.promise;
+  const second = other.resume();
+  await queued.promise;
+  assert.equal(writes, 1);
+  finish.resolve();
+  await Promise.all([first, second]);
+  assert.equal(writes, 1);
+  assert.equal(secondErrors[0]?.taskEnded, true);
+  assert.equal(h.saved().cursor, 'one');
+  h.task.stop();
+  other.stop();
+});
+
+test('仅用户确认切换后，在飞书进度持续不可读时独立提交、写入、完成，保留原进度', async () => {
+  const h = harness({ lookupSubmission: async () => assert.fail('正常提交不查回执') });
+  let posts = 0;
+  h.bitable.bridge.getData = async () => { throw new Error('bridge down'); };
+  h.bitable.bridge.setData = async () => assert.fail('不能改动无法确认归属的旧指针');
+  await assert.rejects(h.task.resume(), /bridge down/);
+  await h.task.submit(async params => {
+    posts++;
+    assert.equal(params.replaces_submission_id, undefined);
+    assert.equal(params.submission_base, 'base');
+    return { taskId: 'separate', receiptAccepted: true };
+  }, undefined, true, {});
+  assert.equal(posts, 1);
+  assert.deepEqual(h.calls, ['write']);
+  await h.tick();
+  assert.deepEqual(h.finished, [1]);
+  assert.deepEqual(h.errors, []);
+});
+
+test('独立提交响应丢失后仍按标识找回，拒绝受理不会清除原任务', async () => {
+  let offline = true;
+  const h = harness({
+    lookupSubmission: async () => ({ submission_state: 'accepted', task_id: 'new' }),
+    getResults: async () => ({ items: [] }),
+  });
+  const read = h.bitable.bridge.getData;
+  await h.bitable.bridge.setData('test', { taskId: 'untouched', baseId: 'base' });
+  h.bitable.bridge.getData = async k => { if (offline) throw new Error('不可读'); return read(k); };
+  await assert.rejects(h.task.resume(), /不可读/);
+  await assert.rejects(h.task.submit(async () => { throw Object.assign(new Error('拒绝'), { apiStatus: -1 }); }, undefined, true, {}), /拒绝/);
+  assert.equal(h.saved().taskId, 'untouched');
+  await h.task.submit(async () => { throw new Error('timeout'); }, undefined, true, {});
+  assert.equal(h.errors.at(-1).startUnknown, true);
+  await h.task.resume();
+  assert.deepEqual(h.finished, [0]);
+  offline = false;
+  assert.equal(h.saved().taskId, 'untouched');
+});
+
+test('已在另一窗口完成的同一任务结束本页轮询，不传递暂停快照', async () => {
+  const errors = [];
+  const h = harness({ lookupSubmission: async () => assert.fail(), onError: (...args) => errors.push(args) });
+  await h.task.submit(async () => ({ taskId: 'old', receiptAccepted: true }), undefined, false, {});
+  await h.bitable.bridge.setData('test:progress:base:old:0:finished', { finished: true });
+  await h.tick();
+  assert.equal(h.task.getActiveTask(), null);
+  assert.equal(errors[0][0].completedElsewhere, true);
+  assert.equal(errors[0][1], undefined);
+  assert.deepEqual(h.calls, ['write']);
+});
+
+test('读取恢复后出现其他窗口任务，开始新任务不绕过原进度保护', async () => {
+  const h = harness({ lookupSubmission: async () => assert.fail() });
+  const original = h.bitable.bridge.getData;
+  h.bitable.bridge.getData = async () => { throw new Error('暂不可读'); };
+  await assert.rejects(h.task.resume(), /暂不可读/);
+  h.bitable.bridge.getData = original;
+  await h.bitable.bridge.setData('test', { baseId: 'base', taskId: 'another-tab', pendingWrite: true });
+  await assert.rejects(h.task.submit(() => assert.fail('不应提交'), undefined, true, {}), /任务进度已变化/);
+  assert.equal(h.saved().taskId, 'another-tab');
+});
+
+for (const completed of [true, false]) {
+  test('另一页已写终态批次，等待页只复核一次且不重复取数，完成标记' + (completed ? '已到' : '未到'), async () => {
+    const h = harness({ lookupSubmission: async () => assert.fail(), getStatus: async () => ({ status: 3 }) });
+    await h.task.submit(async () => ({ taskId: 'same', receiptAccepted: true }), undefined, false, {});
+    const key = 'test:progress:base:same:0';
+    await h.bitable.bridge.setData(key, { ...h.saved(), cursor: 'other', writtenCount: 2 });
+    await h.tick();
+    assert.equal(h.errors.length, 0);
+    if (completed) await h.bitable.bridge.setData(key + ':finished', { finished: true });
+    await h.tick();
+    assert.equal(h.task.getActiveTask(), null);
+    assert.equal(h.errors.length, 1);
+    assert.equal(completed ? h.errors[0].completedElsewhere : h.errors[0].taskEnded, true);
+    assert.deepEqual(h.calls, ['write']);
+  });
+}
+
+test('独立任务仅使用当前页面进度，重新进入同一功能可继续，结束后恢复飞书存储', async () => {
+  const options = { storageKey: 'test', lookupSubmission: async () => assert.fail(), getStatus: async () => ({ status: 1 }),
+    getResults: async () => ({ items: [] }) };
+  const h = harness(options);
+  const original = h.bitable.bridge.getData;
+  h.bitable.bridge.getData = async () => { throw new Error('无法读取'); };
+  await assert.rejects(h.task.resume(), /无法读取/);
+  await h.task.submit(async () => ({ taskId: 'new', receiptAccepted: true }), undefined, true, {});
+  h.task.stop();
+  const finished = [];
+  const reopened = h.create({ ...options, onFinish: (_, task) => finished.push(task.taskId) });
+  assert.equal(await reopened.resume(), true);
+  assert.deepEqual(finished, ['new']);
+  h.bitable.bridge.getData = original;
+  assert.equal(await reopened.resume(), false);
+});
+
+test('独立启动超时后查到拒绝，恢复使用原有飞书进度', async () => {
+  const h = harness({ lookupSubmission: async () => ({ submission_state: 'rejected', reason: '未受理' }) });
+  const read = h.bitable.bridge.getData;
+  await h.bitable.bridge.setData('test', { taskId: 'host', baseId: 'base' });
+  h.bitable.bridge.getData = async () => { throw new Error('不可读'); };
+  await assert.rejects(h.task.resume(), /不可读/);
+  await h.task.submit(async () => { throw new Error('timeout'); }, undefined, true, {});
+  await assert.rejects(h.task.resume(), /未受理/);
+  h.bitable.bridge.getData = read;
+  await h.task.resume();
+  assert.equal(h.task.getActiveTask().taskId, 'host');
+  h.task.stop();
+});
+
+test('明确已被接替的进度不再阻止启动，新提交不再引用旧任务', async () => {
+  const h = harness({
+    lookupSubmission: async () => assert.fail('不应查回执'),
+    getStatus: async task => task.taskId === 'old'
+      ? { status: 3, superseded: true } : { status: 3 },
+    getResults: async task => { assert.equal(task.taskId, 'new'); return { items: [] }; },
+  });
+  await h.task.submit(async () => ({ taskId: 'old', receiptAccepted: true }), undefined, false, {});
+  assert.equal(await h.task.resume(), false);
+  assert.equal(h.errors.at(-1).completedElsewhere, true);
+  let request;
+  await h.task.submit(async params => {
+    request = params;
+    return { taskId: 'new', receiptAccepted: true };
+  }, undefined, true, {});
+  assert.ok(request);
+  assert.equal(request.replaces_task_id, undefined);
+  assert.equal(request.replaces_submission_id, undefined);
+  assert.deepEqual(h.finished, [0]);
+});
+
+test('接替通知迟到时保留其他窗口的任务、原任务的未确认写入和新轮次', async () => {
+  for (const change of [{ taskId: 'new' }, { pendingWrite: true }, { appendState: { pendingCount: 2 } }, { retryGeneration: 1 }]) {
+    const h = harness({
+      lookupSubmission: async () => assert.fail('不应查回执'),
+      getStatus: async task => {
+        await h.bitable.bridge.setData('test', { ...task, ...change });
+        return { status: 3, superseded: true };
+      },
+    });
+    await h.task.submit(async () => ({ taskId: 'old', receiptAccepted: true }), undefined, false, {});
+    assert.equal(await h.bitable.bridge.getData('test:progress:base:old:0:finished'), null);
+    assert.equal(h.saved().taskId, change.taskId || 'old');
+    assert.deepEqual(h.calls, []);
+  }
+});
+
+test('连续丢失启动响应，重开后沿拒绝回执找回最近受理的任务与原输出配置', async () => {
+  for (const accepted of [0, 1]) {
+    const ids = [], queried = [], writes = [];
+    const lookupSubmission = async identity => {
+      const i = ids.indexOf(identity.submission_id);
+      queried.push(i);
+      return i === accepted ? { submission_state: 'accepted', task_id: 'accepted-' + i }
+        : { submission_state: 'rejected', reason: '积分不足' };
+    };
+    const h = harness({ lookupSubmission });
+    for (let i = 0; i < 3; i++) {
+      await h.task.submit(async params => {
+        ids.push(params.submission_id);
+        throw new Error('504');
+      }, undefined, i > 0, { targetTableId: 'table-' + i, selectedFieldKeys: ['field-' + i] });
+    }
+    h.task.stop();
+    const reopened = h.create({
+      storageKey: 'test', lookupSubmission, getStatus: async () => ({ status: 1 }),
+      getResults: async task => ({ items: task.cursor ? [] : [{ id: 'one' }], next_cursor: '1', has_more: false }),
+      writeBatch: async (_, task) => writes.push([task.taskId, task.targetTableId, task.selectedFieldKeys]),
+    });
+    await reopened.resume();
+    assert.deepEqual(queried, accepted ? [2, 1] : [2, 1, 0]);
+    assert.deepEqual(writes, [['accepted-' + accepted, 'table-' + accepted, ['field-' + accepted]]]);
+    assert.equal(await reopened.resume(), false);
+  }
+});
+
+test('中间回执未确认时不越过它，下一次查询从未决位置继续', async () => {
+  const ids = [], seen = [];
+  const h = harness({
+    lookupSubmission: async ({ submission_id }) => {
+      const n = ids.indexOf(submission_id);
+      seen.push(n);
+      if (n === 2) return { submission_state: 'rejected' };
+      if (seen.length === 2) return { submission_state: 'unknown' };
+      return { submission_state: 'accepted', task_id: 'middle' };
+    },
+  });
+  for (let i = 0; i < 3; i++) {
+    await h.task.submit(async p => { ids.push(p.submission_id); throw new Error('504'); }, undefined, i > 0, {});
+  }
+  await assert.rejects(h.task.resume(), e => e.startUnknown);
+  assert.deepEqual(seen, [2, 1]);
+  assert.deepEqual(h.calls, []);
+  await h.task.resume();
+  assert.deepEqual(seen, [2, 1, 1]);
+  assert.deepEqual(h.calls, ['write']);
+});
+
+test('未决提交达到后台上限后不再发请求，仍可查询最后一次提交', async () => {
+  const requests = [];
+  const h = harness({
+    lookupSubmission: async identity => {
+      assert.equal(identity.submission_id, requests.at(-1).submission_id);
+      return { submission_state: 'accepted', task_id: 'accepted' };
+    },
+  });
+  for (let i = 0; i < 35; i++) {
+    await h.task.submit(async p => { requests.push(p); throw new Error('504'); }, undefined, i > 0, {});
+  }
+  assert.equal(requests.length, 34);
+  assert.equal(requests.at(-1).replaces_pending_ids.length, 32);
+  assert.equal(h.errors.at(-1).startUnknown, true);
+  await h.task.resume();
+  assert.deepEqual(h.calls, ['write']);
+});
+
+test('恢复页面只查询，明确未受理时保留手动重试，重投超时后用新回执找回原输出', async () => {
+  const identities = [], submissions = [];
+  const h = harness({
+    lookupSubmission: async identity => {
+      identities.push({ ...identity });
+      return identities.length < 3 ? { submission_state: 'rejected' }
+        : { submission_state: 'accepted', task_id: 'created' };
+    },
+    resubmit: async data => { submissions.push(data); throw new Error('timeout'); },
+  });
+  const input = { url: 'original', selected_field_keys: ['title'] };
+  await h.task.submit(async () => { throw new Error('timeout'); }, undefined, false,
+    { targetTableId: 'original-table' }, input);
+  input.url = 'edited';
+  await assert.rejects(h.task.resume(), e => e.startUnknown);
+  assert.equal(submissions.length, 0);
+  await assert.rejects(h.task.resume(null, null, null, null, true), e => e.startUnknown);
+  assert.equal(submissions.length, 1);
+  assert.equal(submissions[0].url, 'original');
+  assert.notEqual(submissions[0].submission_id, identities[0].submission_id);
+  assert.equal(submissions[0].retry_of_submission_id, identities[0].submission_id);
+  let restored;
+  await h.task.resume(task => { restored = task; }, null, null, null, true);
+  assert.equal(restored.targetTableId, 'original-table');
+  assert.equal(identities[2].submission_id, submissions[0].submission_id);
+  assert.equal(submissions.length, 1);
+});
+
+for (const input of [{ keyword: 'A' }, { url: 'https://mp.weixin.qq.com/s/testA' }]) {
+  test(`${input.url ? '作者作品' : '作品搜索'}复制窗口连续重试同一笔失败提交，每轮共用一个新编号`, async t => {
+    mockTabStorage(t);
+    const key = 'test:submission:base';
+    const rejected = () => Object.assign(new Error(input.url ? '积分不足' : '任务提交失败'),
+      { apiStatus: -1, retryAfterRecharge: !!input.url });
+    const lookupSubmission = async () => ({ submission_state: 'rejected' });
+    const original = harness({ lookupSubmission });
+    await original.task.submit(async () => { throw rejected(); }, undefined, false, {}, input);
+    const copy = sessionStorage.getItem(key);
+    const initialId = JSON.parse(copy).identity.submission_id;
+    const runWindow = async () => {
+      sessionStorage.setItem(key, copy);
+      const posts = [];
+      const h = harness({ lookupSubmission, resubmit: async body => {
+        posts.push(body);
+        if (posts.length === 3) throw new Error('connection reset');
+        throw rejected();
+      } });
+      for (let i = 0; i < 3; i++) {
+        await assert.rejects(h.task.resume(null, null, null, null, true), e => e.startUnknown);
+      }
+      assert.equal(JSON.parse(sessionStorage.getItem(key)).identity.submission_id, posts[2].submission_id);
+      return posts;
+    };
+    const first = await runWindow();
+    assert.deepEqual(await runWindow(), first);
+    const ids = first.map(p => p.submission_id);
+    assert.equal(new Set([initialId, ...ids]).size, 4);
+    for (const id of ids) assert.match(id, /^[0-9a-f]{32}$/);
+    if (input.url) assert.deepEqual(first.map(p => p.retry_of_submission_id), [initialId, ...ids.slice(0, 2)]);
+  });
+}
+
+test('失败项重试已受理后恢复原轮次，沿用写入游标及原创建身份', async () => {
+  const original = { submission_id: 'a'.repeat(32), submission_client: 'b'.repeat(32), submission_base: 'base' };
+  const h = harness({
+    lookupSubmission: async params => {
+      assert.deepEqual(params, { task_id: 'old', retry_generation: 2, retry_request_id: 'c'.repeat(32) });
+      return { submission_state: 'accepted', task_id: 'old' };
+    },
+    resubmit: () => assert.fail('已受理不重发'),
+  });
+  await h.task.submit(async () => { throw new Error('timeout'); }, undefined, false,
+    { taskId: 'old', baseId: 'base', submission: original, retryGeneration: 3, cursor: 'written', writtenCount: 5 },
+    { retry_task_id: 'old', retry_generation: 2, retry_request_id: 'c'.repeat(32) });
+  let restored;
+  await h.task.resume(task => { restored = structuredClone(task); }, null, null, null, true);
+  assert.deepEqual(restored.submission, original);
+  assert.equal(restored.retryGeneration, 3);
+  assert.equal(restored.cursor, 'written');
+  await h.tick();
+  assert.deepEqual(h.finished, [6]);
+});
+
+test('失败项重试提交超时后连续切换两次，始终接替原任务的实际轮次', async () => {
+  const original = { submission_id: 'a'.repeat(32), submission_client: 'b'.repeat(32), submission_base: 'base' };
+  const h = harness({ lookupSubmission: async () => { throw new Error('查询不可用'); } });
+  await h.task.submit(async () => { throw new Error('timeout'); }, undefined, false,
+    { taskId: 'old', submission: original, retryGeneration: 2 },
+    { retry_task_id: 'old', retry_generation: 1, retry_request_id: 'c'.repeat(32) });
+  const submitted = [];
+  for (let i = 0; i < 2; i++) {
+    await h.task.submit(async params => { submitted.push(params); throw new Error('timeout'); }, undefined, true, {});
+  }
+  assert.equal(submitted.length, 2);
+  for (const params of submitted) {
+    assert.equal(params.replaces_submission_id, original.submission_id);
+    assert.equal(params.replaces_task_id, 'old');
+    assert.equal(params.replaces_generation, 1);
+    assert.equal(params.replaces_retry_request_id, 'c'.repeat(32));
+  }
+  assert.deepEqual(submitted[1].replaces_pending_ids, [submitted[0].submission_id]);
+});
+
+test('提交明确失败或排队时保留重试，但积分不足直接说明原因', async () => {
+  for (const message of ['任务提交失败', '续跑任务提交失败，请重试', '续跑任务正在排队，请稍后重试', '积分不足']) {
+    const h = harness({ lookupSubmission: async () => ({ submission_state: 'pending' }) });
+    await h.task.submit(async () => { throw Object.assign(new Error(message), { apiStatus: -1 }); },
+      undefined, false, {}, { url: 'original' });
+    if (message === '积分不足') {
+      assert.equal(h.errors[0].message, message);
+      assert.equal(await h.task.resume(), false);
+    } else {
+      assert.equal(h.errors[0].startUnknown, true);
+      await assert.rejects(h.task.resume(), e => e.startUnknown);
+    }
+  }
+});
+
+test('连续启动异常后，重开和再次点击重试都只允许提交最近的输入', async () => {
+  const posted = [];
+  const h = harness({
+    lookupSubmission: async () => ({ submission_state: 'rejected', reason: '任务提交失败' }),
+    resubmit: async data => {
+      posted.push(data.keyword);
+      if (posted.length === 1) throw Object.assign(new Error('积分不足'), { apiStatus: -1 });
+      return { taskId: 'new' };
+    },
+  });
+  for (const keyword of ['A', 'B']) {
+    await h.task.submit(async () => { throw new Error('timeout'); }, undefined,
+      keyword === 'B', { targetTableId: keyword }, { keyword });
+  }
+  await assert.rejects(h.task.resume(), e => e.startUnknown);
+  assert.deepEqual(posted, []);
+  const retry = () => h.task.resume(null, null, null, null, true);
+  await assert.rejects(retry(), /积分不足/);
+  assert.deepEqual(posted, ['B']);
+  await retry();
+  assert.deepEqual(posted, ['B', 'B']);
+  assert.equal(h.saved().targetTableId, 'B');
+  h.task.stop();
+});
+
+test('查询与重新提交时 API Key 失效，保留回执并提示重新设置', async () => {
+  for (const stage of ['lookup', 'resend']) {
+    const invalid = Object.assign(new Error('鉴权失败'), { code: 'INVALID_API_KEY' });
+    let valid = false;
+    const h = harness({
+      lookupSubmission: async () => {
+        if (!valid && stage === 'lookup') throw invalid;
+        return { submission_state: 'rejected' };
+      },
+      resubmit: async () => {
+        if (!valid) throw invalid;
+        return { taskId: 'ok' };
+      },
+    });
+    await h.task.submit(async () => { throw new Error('timeout'); }, undefined, false, {}, { keyword: 'A' });
+    const retry = () => h.task.resume(null, null, null, null, true);
+    await assert.rejects(retry(), /API Key 已失效，请重新设置/);
+    valid = true;
+    await retry();
+    assert.equal(h.saved().taskId, 'ok');
+    h.task.stop();
+  }
+});
+
+test('开始新任务被直接拒绝后可以查旧回执，但不能重发旧输入', async () => {
+  const posted = [];
+  const h = harness({
+    lookupSubmission: async () => ({ submission_state: 'rejected', reason: '任务提交失败' }),
+    resubmit: async input => { posted.push(input.keyword); return { taskId: 'A' }; },
+  });
+  await h.task.submit(async () => { throw new Error('timeout'); }, undefined, false, {}, { keyword: 'A' });
+  await assert.rejects(h.task.submit(async () => {
+    throw Object.assign(new Error('积分不足'), { apiStatus: -1 });
+  }, undefined, true, {}, { keyword: 'B' }), /积分不足/);
+  await assert.rejects(h.task.resume(null, null, null, null, true), error => error.startRejected);
+  assert.deepEqual(posted, []);
 });

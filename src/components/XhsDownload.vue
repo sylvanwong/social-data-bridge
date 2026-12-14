@@ -562,7 +562,12 @@ const extractXhsLink = (value) => {
     for (const item of value) {
       if (item.type === 'url' && item.link) {
         const link = item.link;
-        if (link.includes('xhslink.com') || link.includes('xiaohongshu.com')) {
+        const lowerLink = link.toLowerCase();
+        if (
+          lowerLink.includes('xhslink.com') ||
+          lowerLink.includes('xiaohongshu.com') ||
+          lowerLink.includes('rednote.com')
+        ) {
           return link;
         }
       }

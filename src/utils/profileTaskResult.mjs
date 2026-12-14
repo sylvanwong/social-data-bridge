@@ -52,6 +52,9 @@ export const buildProfileTaskResult = (status = {}, task = {}, finishedAt = new 
   const scopeWarning = status.scope_warning || '';
   return {
     status: resultStatus,
+    emptyConfirmed: Number(status.status) === 1 && status.fetched_count === 0,
+    retryNotice: Number(status.status) === 1 && task.previousFailed > 0 && fetchFailures + invalid >= task.previousFailed
+      ? `重试完成，仍有 ${fetchFailures + invalid} 位作者的作品获取失败` : '',
     taskId: task.taskId || status.task_id || '',
     total: total + invalid,
     inputCount,
@@ -63,7 +66,7 @@ export const buildProfileTaskResult = (status = {}, task = {}, finishedAt = new 
     requestCount: numberOrZero(status.request_count ?? succeeded + fetchFailures),
     fetchedCount: numberOrZero(status.fetched_count ?? task.writtenCount),
     writtenCount: numberOrZero(task.writtenCount),
-    executionDurationSeconds: resultStatus !== 'running' && Number.isFinite(task.executionStartedAt) && task.executionStartedAt > 0 && elapsedMs >= 0
+    executionDurationSeconds: !task.restored && !task.retryGeneration && resultStatus !== 'running' && Number.isFinite(task.executionStartedAt) && task.executionStartedAt > 0 && elapsedMs >= 0
       ? Math.floor(elapsedMs / 1000) : null,
     finishedAt: resultStatus === 'running' ? '' : finishedAt,
     reason,

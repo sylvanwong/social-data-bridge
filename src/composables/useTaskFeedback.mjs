@@ -17,11 +17,30 @@ export function useTaskFeedback({ executionResult } = {}) {
   const endingMissingTarget = ref(false);
   let disposed = false;
   const noticeRequiresReopen = ref(false);
+  const progressChanged = ref(false);
+  const startUnknown = ref(false);
+  const startFailed = ref(false);
+  const restoreIssue = ref('');
+  const restoreFailed = error => {
+    hide();
+    // Preserve the SDK error for diagnosis while the action area explains recovery.
+    if (error) {
+      toastType.value = 'error';
+      taskNotice.value = toastText.value = errorText(error);
+    }
+    restoreIssue.value = restoreIssue.value ? '仍无法读取任务进度' : '暂时无法读取任务进度';
+  };
   let timer = null;
 
   const cancelTimer = () => { if (timer !== null) clearTimeout(timer); timer = null; };
-  const clearNotice = () => { missingTargetAction.value = null; endPausedAction.value = null; taskNotice.value = ''; noticeRequiresReopen.value = false; };
+  const clearNotice = () => { progressChanged.value = false; missingTargetAction.value = null; endPausedAction.value = null; taskNotice.value = ''; noticeRequiresReopen.value = false; };
   const hide = () => { cancelTimer(); toastVisible.value = false; };
+  const showStartIssue = error => {
+    startUnknown.value = !error.restoreOnly;
+    startFailed.value = !!error.restoreOnly;
+    taskNotice.value = error.message;
+    hide();
+  };
   const progress = (text, { stopping = false } = {}) => {
     cancelTimer();
     const message = String(text || '正在处理…');
@@ -43,9 +62,20 @@ export function useTaskFeedback({ executionResult } = {}) {
       ? 8000 : kind === 'success' || (stopped && !failCount) ? 3000 : 5000;
     timer = setTimeout(() => { timer = null; toastVisible.value = false; }, duration);
   };
+  // A card is presented after Vue has laid it out. Keep recovery callbacks intact.
+  const present = ({ visible, tone, brief, retryNotice }) => {
+    if (disposed || toastType.value === 'loading' && toastVisible.value) return;
+    hide();
+    if (visible && !retryNotice) return;
+    toastType.value = retryNotice ? 'warning' : tone === 'neutral' ? 'info' : tone;
+    toastText.value = retryNotice || brief;
+    toastVisible.value = true;
+    timer = setTimeout(hide, !retryNotice && (tone === 'success' || brief.startsWith('已停止') && tone === 'neutral') ? 3000 : 5000);
+  };
   const fail = (error, { persist = false, requiresReopen = !!error?.requiresReopen, fallbackEndAction = null } = {}) => {
     const text = errorText(error);
     finish(text, { type: 'error' });
+    progressChanged.value = !!error?.taskEnded && !requiresReopen;
     missingTargetAction.value = error?.endMissingTarget || null;
     if (!requiresReopen && !error?.cause?.requiresReopen && !error?.taskEnded && !missingTargetAction.value) {
       endPausedAction.value = error?.endPausedTask || fallbackEndAction;
@@ -101,5 +131,5 @@ export function useTaskFeedback({ executionResult } = {}) {
   };
 
   onUnmounted(() => { disposed = true; hide(); clearNotice(); });
-  return { endPausedAction, missingTargetAction, endingMissingTarget, endMissingTargetTask, toastVisible, toastText, toastType, toastLoading, taskNotice, noticeRequiresReopen, begin, progress, finish, fail, recordFailure, hide, clearNotice };
+  return { present, progressChanged, showStartIssue, startUnknown, startFailed, restoreIssue, restoreFailed, endPausedAction, missingTargetAction, endingMissingTarget, endMissingTargetTask, toastVisible, toastText, toastType, toastLoading, taskNotice, noticeRequiresReopen, begin, progress, finish, fail, recordFailure, hide, clearNotice };
 }

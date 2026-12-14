@@ -24,6 +24,7 @@ function fixture(task = { taskId: 'old-task' }, env = production) {
     return { config, status: 200, data: await reply(call) };
   };
   const bindings = { executionResult: useTaskExecutionResult(), latestExecutionResult: { value: null }, buildTaskExecutionResult,
+    feedback: { startUnknown: { value: false } }, pendingSearchSettings: { value: null },
     ...api, getPendingWriteLimit, request: api.service, props: { api_key: 'test-only' },
     selectedFieldKeys: { value: ['aweme_id'] }, mappingDraft: { value: [] },
     formData1: { value: { social_type: 'douyin', keyword: '露营\n徒步', sort_type: 2, publish_time: 2,
@@ -40,6 +41,7 @@ function fixture(task = { taskId: 'old-task' }, env = production) {
     const node = declarations.find(item => item.id.name === name).init;
     return new Function(...Object.keys(bindings), `return (${source.slice(node.start, node.end)});`)(...Object.values(bindings));
   };
+  bindings.sendKeywordRequest = handler('sendKeywordRequest');
   const callbacks = Object.fromEntries(declarations.find(node => node.id.name === 'keywordStreamTask').init.arguments[0].properties
     .filter(node => ['getStatus', 'getResults', 'isTerminal'].includes(node.key.name))
     .map(node => [node.key.name, new Function(...Object.keys(bindings), `return (${source.slice(node.value.start, node.value.end)});`)(...Object.values(bindings))]));

@@ -38,6 +38,7 @@ for (const [input, platform, url] of [
   ['9.74 【抖音商城】https://v.douyin.com/3N9D4dqMxek/ 商品分享文案', 'douyin', 'https://v.douyin.com/3N9D4dqMxek/'],
   ['https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id=1', 'douyin', 'https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id=1'],
   ['商品 https://www.xiaohongshu.com/goods/abc?sku_id=123 分享', 'xhs', 'https://www.xiaohongshu.com/goods/abc?sku_id=123'],
+  ['商品 https://www.rednote.com/goods-detail/abc?sku_id=123 分享', 'xhs', 'https://www.rednote.com/goods-detail/abc?sku_id=123'],
   ['https://xhslink.com/a/abc', 'xhs', 'https://xhslink.com/a/abc'],
 ]) test(`商品详情正确识别链接平台：${platform} ${url}`, () => {
   assert.deepEqual(buildProductDetailRequest(input), { social_type: platform, url });
