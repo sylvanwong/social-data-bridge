@@ -5,7 +5,8 @@ let keywordHistoryPublish = Promise.resolve();
 </script>
 
 <script setup>
-import TaskExecutionResult from './TaskExecutionResult.vue';
+import { ElMessageBox } from 'element-plus';
+import TaskResultCard from './TaskResultCard.vue';
 import { buildTaskExecutionResult } from '../utils/taskExecutionResult.mjs';
 import { getPendingWriteLimit } from '../utils/taskWriteState.mjs';
 import { createTableConfigSaver, parseTableConfigList } from '@/utils/tableOutputConfig.mjs';
@@ -20,6 +21,7 @@ import { useSocialData, showErrorMsg, KEYWORD_SEARCH_FIELD_MAPPING, getDefaultSe
 import { useIncrementalTask } from '@/composables/useIncrementalTask'
 
 const latestExecutionResult = ref(null);
+const pendingSearchSettings = ref(null);
 
 const TASK_TOAST_SUFFIX = '请勿关闭插件，关闭将中断任务';
 const KEYWORD_HISTORY_KEY = 'search_keyword';
@@ -431,10 +433,13 @@ const clearing = ref(false);
 const requiresReopen = ref(false);
 let componentUnmounted = false;
 const restoreTask = async (task, progressText = '正在恢复未完成的数据获取任务…', restoring = false) => {
+  latestExecutionResult.value = null;
   const restoreForm = restoring && activeKeywordTaskId.value !== task.taskId && task.formData;
   hasRecoverableTask.value = true;
   loading.value = true;
   activeKeywordTaskId.value = task.taskId;
+  if (feedback.startUnknown) feedback.startUnknown.value = false;
+  if (feedback.startFailed) feedback.startFailed.value = false;
   const status = task.latestStatus;
   isCancelling.value = Number(status?.status) === 3 || status?.status_text === 'cancel_requested' || !!status?.cancel_requested;
   showToast(isCancelling.value ? getStoppingText(task) : progressText);
@@ -460,18 +465,30 @@ const resumeSavedTask = async (endMissingTarget = false, expectedTask) => {
     return feedback.endMissingTargetTask(loading, hasRecoverableTask, requiresReopen, task => resumeSavedTask(false, task));
   }
   loading.value = true;
-  latestExecutionResult.value = null;
   let fallbackEndAction = feedback.endPausedAction?.value;
   feedback.begin('正在检查未完成任务…');
   try {
     await nextTick();
     const resumed = await keywordStreamTask.resume(task => {
       fallbackEndAction = null;
-      return restoreTask(task, undefined, true);
-    }, expectedTask, () => { hasRecoverableTask.value = false; });
+      if (feedback.restoreIssue) feedback.restoreIssue.value = '';
+      task.executionStartedAt = undefined;
+      return restoreTask(task, undefined, !endMissingTarget && !hasRecoverableTask.value);
+    }, expectedTask, () => {
+      hasRecoverableTask.value = false;
+      latestExecutionResult.value = null;
+      if (feedback.restoreIssue) feedback.restoreIssue.value = '';
+    }, () => {
+      if (feedback.restoreIssue?.value) {
+        feedback.restoreIssue.value = '';
+        hasRecoverableTask.value = false;
+      }
+    }, endMissingTarget === true && !!feedback.startUnknown?.value);
     if (!resumed) {
       loading.value = false;
-      if (hasRecoverableTask.value) feedback.fail('未读取到当前表格的恢复进度，请核对当前多维表格和已写入结果后重试恢复', { persist: true });
+      if (feedback.restoreIssue?.value && !latestExecutionResult.value) {
+        feedback.restoreFailed();
+      } else if (hasRecoverableTask.value) feedback.fail('未读取到当前表格的恢复进度，请核对当前多维表格和已写入结果后重试恢复', { persist: true });
       else {
         hideToast();
         return false;
@@ -481,7 +498,20 @@ const resumeSavedTask = async (endMissingTarget = false, expectedTask) => {
     hasRecoverableTask.value = true;
     requiresReopen.value = !!error.requiresReopen;
     loading.value = false;
-    feedback.fail(error, { persist: true, requiresReopen: requiresReopen.value, fallbackEndAction });
+    if (error.startUnknown) {
+      if (error.startSnapshot) pendingSearchSettings.value = error.startSnapshot;
+      feedback.showStartIssue(error);
+      return;
+    }
+    if (error.startRejected) {
+      feedback.startUnknown.value = false;
+      feedback.startFailed.value = error.previous;
+      hasRecoverableTask.value = error.previous;
+      feedback.fail(error, { persist: true });
+      return;
+    }
+    if (!latestExecutionResult.value && !requiresReopen.value && !error.endMissingTarget && !fallbackEndAction) feedback.restoreFailed(error);
+    else feedback.fail(error, { persist: true, requiresReopen: requiresReopen.value, fallbackEndAction });
   }
 };
 
@@ -489,6 +519,11 @@ const keywordTaskApiPath = (task, path) => buildFeishuApiPath(path,
   task.apiPathPrefix ?? LEGACY_FEISHU_API_PATH_PREFIX);
 
 const keywordStreamTask = useIncrementalTask({
+  resubmit: (data, task) => sendKeywordRequest(data, task),
+  lookupSubmission: async params => (await feishuRequest({
+    url: buildFeishuApiPath('/v1/feishu/keyword/task'), method: 'get', params,
+    headers: { authorization: `Bearer ${props.api_key}` },
+  })).data,
   requestStop: task => cancelKeywordTask(task),
   storageKey: STREAM_TASK_STORAGE_KEY,
   operationTimeoutMs: 180000,
@@ -579,13 +614,28 @@ const keywordStreamTask = useIncrementalTask({
     else showCompletionToast(`处理完成，已写入 ${task.writtenCount || 0} 条作品`, { empty: !task.writtenCount });
   },
   onError: async (error, task) => {
-    latestExecutionResult.value = { ...buildTaskExecutionResult(task?.latestStatus, task || {}, { kind: 'keyword' }), status: task?.taskId || error.taskCreated || error.requiresReopen ? 'paused' : 'interrupted', reason: error?.response?.data?.msg || error.message || '任务已暂停' };
+    if (task?.taskId && !error.taskEnded) latestExecutionResult.value = { ...buildTaskExecutionResult(task?.latestStatus, task || {}, { kind: 'keyword' }), status: 'paused',
+      formData: task.formData, selectedFieldKeys: task.selectedFieldKeys, fieldMappings: task.fieldMappings,
+      reason: error?.response?.data?.msg || error.message?.split('\n')[0] || '暂时无法读取任务进度' };
     clearing.value = false;
+    if (error.pointerUnreadable && !task?.taskId) {
+      loading.value = false;
+      hasRecoverableTask.value = true;
+      feedback.restoreFailed(error);
+      return;
+    }
+    if (error.startUnknown) {
+      feedback.showStartIssue(error);
+      hasRecoverableTask.value = true;
+      loading.value = false;
+      return;
+    }
     hasRecoverableTask.value = !!task?.taskId || !!error.taskCreated;
     requiresReopen.value = !!error.requiresReopen;
     loading.value = false;
     isCancelling.value = false;
     activeKeywordTaskId.value = '';
+    if (error.completedElsewhere) return feedback.finish(error.message, { type: 'info' });
     feedback.fail(error, { persist: hasRecoverableTask.value, requiresReopen: requiresReopen.value });
   },
 });
@@ -620,7 +670,18 @@ const cancelKeywordTask = async (savedTask) => {
   }
 };
 
-const postSearchTask = async (targetTableId = "") => {
+const sendKeywordRequest = async (data, snapshot) => {
+  const executionStartedAt = Date.now();
+  const response = await feishuRequest({
+    url: keywordTaskApiPath(snapshot, '/v1/feishu/keyword/task'), method: 'post',
+    headers: { authorization: `Bearer ${props.api_key}` }, data,
+  });
+  const res = response.data;
+  if (res?.sta !== 0 || !res.data?.task_id) throw Object.assign(new Error(res?.msg || '创建任务未返回任务ID'), { apiStatus: Number(res?.sta) });
+  return { taskId: res.data.task_id, executionStartedAt, ...(res.data.submission_state === 'accepted' && { receiptAccepted: true }), ...snapshot };
+};
+
+const postSearchTask = async (targetTableId = "", replace = false) => {
   const outputSnapshot = {
     formData: JSON.parse(JSON.stringify(formData1.value)),
     targetTableId, selectedFieldKeys: [...selectedFieldKeys.value],
@@ -681,37 +742,33 @@ const postSearchTask = async (targetTableId = "") => {
     };
   }
   showToast(`正在提交关键词搜索任务...${TASK_TOAST_SUFFIX}`, true);
-  await keywordStreamTask.submit(async () => {
-    const response = await feishuRequest({
-      url: buildFeishuApiPath('/v1/feishu/keyword/task'),
-      method: "post",
-      headers: { 'authorization': `Bearer ${props.api_key}` },
-      data: {
-        social_type: formData1.value.social_type,
-        keyword: formData1.value.keyword,
-        pages: formData1.value.workFetchRange.type === 'all'
-          ? 0
-          : Number(formData1.value.workFetchRange.pages),
-        work_fetch_range: normalizeWorkFetchRange(),
-        filter_config,
-        selected_field_keys: outputSnapshot.selectedFieldKeys,
-      },
-    });
-    const res = response.data;
-    if (res?.sta !== 0 || !res.data?.task_id) throw new Error(res?.msg || '创建任务未返回任务ID');
-    return {
-      taskId: res.data.task_id, pendingWrite: false,
-      apiBaseUrl: FEISHU_API_BASE_URL, apiPathPrefix: FEISHU_API_PATH_PREFIX,
-      ...outputSnapshot,
-    };
-  }, task => restoreTask(task, '任务已创建，正在准备获取作品…'));
+  const snapshot = { ...outputSnapshot, pendingWrite: false, apiBaseUrl: FEISHU_API_BASE_URL, apiPathPrefix: FEISHU_API_PATH_PREFIX };
+  const input = {
+    social_type: snapshot.formData.social_type,
+    keyword: snapshot.formData.keyword,
+    pages: snapshot.formData.workFetchRange.type === 'all'
+      ? 0
+      : Number(snapshot.formData.workFetchRange.pages),
+    work_fetch_range: normalizeWorkFetchRange(snapshot.formData.workFetchRange),
+    filter_config,
+    selected_field_keys: outputSnapshot.selectedFieldKeys,
+  };
+  await keywordStreamTask.submit(submission => sendKeywordRequest({ ...submission, ...input }, snapshot),
+    task => restoreTask(task, '任务已创建，正在准备获取作品…'), replace, snapshot, input);
+  if (feedback.startUnknown?.value) pendingSearchSettings.value = outputSnapshot;
 };
 
-const getSearchData = async (targetTableId = "") => {
+const getSearchData = async (targetTableId = "", replace = false) => {
+  if (replace && !await confirmReplacement()) {
+    loading.value = false;
+    return false;
+  }
   if (componentUnmounted) return;
+  if (replace) feedback.clearNotice();
   loading.value = true;
   currentTableName.value = getFirstKeyword(formData1.value.keyword) || '社媒数据助手';
-  await postSearchTask(targetTableId);
+  await postSearchTask(targetTableId, replace);
+  return true;
 };
 
 const loadTableOptions = async () => {
@@ -912,9 +969,9 @@ onUnmounted(() => {
   keywordStreamTask.stop();
 });
 
-const commit = async () => {
+const commit = async (replace = false) => {
   if (requiresReopen.value || componentUnmounted) return;
-  if (hasRecoverableTask.value) return resumeSavedTask();
+  if (hasRecoverableTask.value && !replace) return resumeSavedTask();
   if (isSubmitting.value || loading.value) {
     return;
   }
@@ -950,10 +1007,10 @@ const commit = async () => {
       showErrorMsg("请选择现有表格");
       return;
     }
+    const begin = replace ? feedback.progress : feedback.begin;
     if (radio === 2 && !tableConfigsLoaded.value) {
       loading.value = true;
-      latestExecutionResult.value = null;
-      feedback.begin('正在读取输出表配置…');
+      begin('正在读取输出表配置…');
       const loaded = await loadTableOutputConfigs();
       if (componentUnmounted) return;
       if (!loaded) throw tableConfigsError || new Error('读取输出表配置失败');
@@ -969,8 +1026,7 @@ const commit = async () => {
     }
 
     loading.value = true;
-    latestExecutionResult.value = null;
-    feedback.begin('正在启动关键词搜索...');
+    begin('正在启动关键词搜索...');
     await nextTick();
     if (radio === 2) {
       showToast(`正在检查目标表字段...${TASK_TOAST_SUFFIX}`, true);
@@ -981,7 +1037,7 @@ const commit = async () => {
         onProgress: showFieldProgress,
       });
       if (isValid) {
-        await getSearchData(table_id);
+        await getSearchData(table_id, replace);
       } else {
         loading.value = false;
         showCompletionToast('目标字段校验未通过，任务未开始', { type: 'error' });
@@ -989,13 +1045,18 @@ const commit = async () => {
       return;
     }
 
-    await getSearchData("");
+    if (await getSearchData("", replace) === false) return;
     if (componentUnmounted) return;
     void saveKeywordHistory(social_type, keyword).catch(() => console.warn('保存关键词搜索历史失败'));
   } catch (error) {
     loading.value = false;
     requiresReopen.value = !!error.requiresReopen;
-    feedback.fail(error, { persist: requiresReopen.value });
+    if (replace && error.startRejected) {
+      feedback.showStartIssue({ restoreOnly: true, message: `未能开始新任务，${error.message}` });
+      return;
+    }
+    if (replace && !feedback.startUnknown?.value) feedback.startFailed.value = true;
+    feedback.fail(replace ? `未能开始新任务，${error.message}` : error, { persist: requiresReopen.value });
   } finally {
     isSubmitting.value = false;
   }
@@ -1010,6 +1071,28 @@ const taskActionState = computed(() => {
   if (hasRecoverableTask.value) return 'recoverable';
   return 'idle';
 });
+
+const recoverySettingsChanged = computed(() => {
+  const retrying = feedback.startUnknown?.value;
+  const task = retrying ? pendingSearchSettings.value : latestExecutionResult.value;
+  if (!task?.formData || (!retrying && task.status !== 'paused')) return false;
+  return Object.keys(task.formData).some(key => JSON.stringify(task.formData[key]) !== JSON.stringify(formData1.value[key]))
+    || JSON.stringify(task.selectedFieldKeys) !== JSON.stringify(selectedFieldKeys.value)
+    || (task.formData.radio === 2 && JSON.stringify(task.fieldMappings) !== JSON.stringify(mappingDraft.value));
+});
+
+const confirmReplacement = async () => {
+  feedback.hide();
+  try {
+    const message = feedback.restoreIssue?.value
+      ? '上次任务可能仍在运行。新任务的进度仅保留在当前页面，请勿关闭或刷新。'
+      : '开始后将无法恢复上次任务，已写入的数据会保留。';
+    await ElMessageBox.confirm(message, '确定开始新任务？', {
+      confirmButtonText: '开始新任务', cancelButtonText: '取消',
+    });
+    return !componentUnmounted;
+  } catch { return false; }
+};
 
 const handleTaskAction = () => {
   if (taskActionState.value === 'recoverable') return resumeSavedTask(true);
@@ -1384,22 +1467,24 @@ watch(selectedFieldKeys, (keys) => {
         </div>
         </section>
       </el-form>
-      <p v-if="taskNotice" class="sub-hint" role="status">{{ taskNotice }}</p>
+      <p v-if="taskActionState === 'recoverable' && (feedback.startUnknown?.value || (feedback.startFailed?.value && taskNotice))" class="sub-hint" role="status">{{ taskNotice || '任务启动异常，请重试' }}</p>
+      <p v-else-if="taskActionState === 'recoverable' && !latestExecutionResult && feedback.restoreIssue?.value" class="sub-hint" role="status">
+        <strong>未能恢复上次任务</strong><br />{{ feedback.restoreIssue.value }}
+      </p>
+      <p v-else-if="taskNotice && latestExecutionResult?.status !== 'paused'" class="sub-hint" role="status">{{ taskNotice }}</p>
 
+      <p v-if="taskActionState === 'recoverable' && !feedback.startFailed?.value && recoverySettingsChanged && !feedback.missingTargetAction?.value" class="sub-hint">{{ feedback.startUnknown?.value ? '重试' : '恢复任务' }}将沿用上次的设置</p>
       <el-button
         class="commit-btn"
         :class="{ 'is-running': taskActionState === 'running' || taskActionState === 'stopping' }"
         :loading="taskActionState === 'submitting' || taskActionState === 'stopping' || taskActionState === 'clearing'"
         :disabled="taskActionState === 'submitting' || taskActionState === 'stopping' || taskActionState === 'clearing' || taskActionState === 'reopen' || (taskActionState === 'idle' && formData1.radio === 2 && (tableConfigApplying || !!tableConfigLoadError))"
         @click="handleTaskAction"
-      >{{ feedback.endingMissingTarget?.value ? '正在结束任务…' : taskActionState === 'clearing' ? '执行中…' : taskActionState === 'submitting' ? '准备中…' : taskActionState === 'stopping' ? '正在停止…' : taskActionState === 'running' ? '停止任务' : taskActionState === 'reopen' ? '请重新进入插件恢复' : taskActionState === 'recoverable' ? (feedback.missingTargetAction?.value ? '结束本次任务' : '恢复任务') : '立即执行' }}</el-button>
-        <template v-if="taskActionState === 'recoverable' && feedback.endPausedAction?.value">
-          <el-button class="append-end-write-btn" @click="resumeSavedTask('paused')">结束本次任务</el-button>
-          <p class="sub-hint">已写入的数据会保留，未写入的结果将无法继续写入。</p>
-        </template>
+      >{{ feedback.endingMissingTarget?.value ? '正在结束任务…' : taskActionState === 'clearing' ? '执行中…' : taskActionState === 'submitting' ? '准备中…' : taskActionState === 'stopping' ? '正在停止…' : taskActionState === 'running' ? '停止任务' : taskActionState === 'reopen' ? '请重新进入插件恢复' : taskActionState === 'recoverable' ? (feedback.startUnknown?.value ? '重试' : feedback.progressChanged?.value ? '重新查询' : feedback.missingTargetAction?.value ? '结束本次任务' : feedback.startFailed?.value ? '恢复上次任务' : '恢复任务') : '立即执行' }}</el-button>
+        <el-button v-if="taskActionState === 'recoverable' && !feedback.missingTargetAction?.value" class="append-end-write-btn" @click="commit(true)">开始新任务</el-button>
     </div>
 
-    <TaskExecutionResult :result="latestExecutionResult" />
+    <TaskResultCard :result="latestExecutionResult" kind="keyword" @present="feedback.present" />
 
     <TaskFeedback :visible="toastVisible" :text="toastText" :kind="toastType" />
   </div>

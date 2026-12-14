@@ -357,8 +357,7 @@ const prepareAttachmentPipeline = async (entries, apiKey, metrics = null, upload
     const expected = getAttachmentUrls(entry.config, entry.item).length;
     let files = [];
     let failureReason = '';
-    // CDN/proxy requests can fail transiently. The benchmark retries a
-    // failed item twice, while still rejecting permanent partial downloads.
+    // 下载不完整时不生成空附件单元格，否则更新会清空原文件。
     for (let attempt = 0; attempt < 3 && files.length !== expected; attempt += 1) {
       assertActive?.();
       if (attempt > 0) downloadRetryCount += 1;
@@ -369,7 +368,8 @@ const prepareAttachmentPipeline = async (entries, apiKey, metrics = null, upload
         await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
       }
     }
-    if (metrics && files.length !== expected) {
+    if (files.length !== expected) {
+      if (!metrics) throw Object.assign(new Error(`${entry.config.name || '附件'}下载失败，本批尚未写入`), { stopPolling: true });
       const workId = entry.item?.aweme_id || entry.item?._id || entry.item?.id || 'unknown';
       throw new Error(`测试图片下载不完整：作品 ${workId}，期望 ${expected} 张，成功 ${files.length} 张，已尝试 3 次；${failureReason}`);
     }
@@ -964,8 +964,11 @@ export const useSocialData = (getTableName, api_key, fieldMapping = FIELD_MAPPIN
 
       let records = [];
       let normalizedRecords = [];
-      const keepExistingValue = (config, value) =>
-        options.writeMode === 'upsert' && config.preserveOnEmpty && (value == null || value === '');
+      const keepExistingValue = (config, value, item) =>
+        options.writeMode === 'upsert' && (
+          (config.preserveOnEmpty && (value == null || value === '')) ||
+          (options.attachmentPipeline && config.type === FieldType.Attachment && !getAttachmentUrls(config, item).length)
+        );
       if (options.parallelCellCreation) {
         const recordChunks = chunkRecords(list, options.cellCreationBatchSize || 50);
         for (const items of recordChunks) {
@@ -976,7 +979,7 @@ export const useSocialData = (getTableName, api_key, fieldMapping = FIELD_MAPPIN
               const value = await normalizeCellValue(activeTable, field, sourceValue, config, fieldType, extra, item, api_key);
               options.assertActive?.();
               const cell = await field.createCell(value);
-              return { cell, fieldId: field.id, value: await cell.getValue(), keepExisting: keepExistingValue(config, sourceValue) };
+              return { cell, fieldId: field.id, value: await cell.getValue(), keepExisting: keepExistingValue(config, sourceValue, item) };
             }));
             return {
               record: cells.map(entry => entry.cell),
@@ -998,7 +1001,7 @@ export const useSocialData = (getTableName, api_key, fieldMapping = FIELD_MAPPIN
             const cell = await field.createCell(value);
             record.push(cell);
             options.assertActive?.();
-            if (!keepExistingValue(config, sourceValue)) {
+            if (!keepExistingValue(config, sourceValue, item)) {
               normalizedRecord[field.id] = await cell.getValue();
             }
             options.assertActive?.();

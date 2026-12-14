@@ -5,8 +5,8 @@ import { taskResultErrorText } from '../utils/taskExecutionResult.mjs';
 export function useTaskExecutionResult({ inputUnit = '条', outputUnit = '数据' } = {}) {
   const result = ref(null);
   let startedAt, total, succeeded, failed, uncertain, writtenCount, failedItems;
-  const begin = inputTotal => {
-    result.value = null; startedAt = Date.now();
+  const begin = (inputTotal, started = Date.now()) => {
+    result.value = null; startedAt = started;
     total = Number.isFinite(inputTotal) && inputTotal >= 0 ? inputTotal : undefined;
     succeeded = 0; failed = 0; uncertain = 0; writtenCount = 0; failedItems = [];
   };

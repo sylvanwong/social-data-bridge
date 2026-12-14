@@ -6,7 +6,7 @@ export function buildProductDetailRequest(input) {
     const host = new URL(url).hostname.toLowerCase();
     const belongsTo = domain => host === domain || host.endsWith(`.${domain}`);
     if (['douyin.com', 'jinritemai.com'].some(belongsTo)) return { social_type: 'douyin', url };
-    if (['xiaohongshu.com', 'xhslink.com'].some(belongsTo)) return { social_type: 'xhs', url };
+    if (['xiaohongshu.com', 'rednote.com', 'xhslink.com'].some(belongsTo)) return { social_type: 'xhs', url };
   }
   throw new Error('请输入有效的抖音或小红书商品链接');
 }

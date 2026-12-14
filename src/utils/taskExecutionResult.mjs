@@ -35,12 +35,16 @@ export function buildTaskExecutionResult(source = {}, task = {}, { kind = 'keywo
   const now = Date.now();
   // start/end 在部分接口是分页参数；仅使用本地明确记录的毫秒时间。
   const started = task.executionStartedAt;
+  // 作品搜索的服务端耗时只覆盖采集。恢复后没有连续计时，不能据此推算写表完成时间。
+  const reportedDuration = kind === 'keyword' ? undefined : count(source.duration_seconds);
   return {
+    ...(kind === 'keyword' ? { succeeded, scopeWarning: source.scope_warning,
+      emptyConfirmed: code === 1 && source.fetched_count === 0 } : {}),
     status: state, stats, outputUnit, writtenCount: count(task.writtenCount), failed,
     reason: source.reason || source.message || '',
     notes: [...(source.scope_warning ? [source.scope_warning] : []), ...(kind === 'comment' && count(source.sort_fallback_count) > 0 ? [`其中 ${source.sort_fallback_count} 个作品使用了默认排序`] : [])],
     failedItems: taskResultFailedItems(source.failed_items ?? source.failedItems),
-    executionDurationSeconds: count(source.duration_seconds) ?? (Number.isFinite(started) && started > 0 && now >= started ? Math.floor((now - started) / 1000) : null),
+    executionDurationSeconds: reportedDuration ?? (Number.isFinite(started) && started > 0 && now >= started ? Math.floor((now - started) / 1000) : null),
     finishedAt: new Date(now).toISOString(),
   };
 }

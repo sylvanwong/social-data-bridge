@@ -1,3 +1,4 @@
+import { getDramaCommentEntry } from '../src/utils/dramaFields.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -48,7 +49,7 @@ function fixture(page, env) {
   };
   const payload = { plugin_type: 'profile_fetch', base_id: 'base', target_table_id: 'target', write_mode: 'append',
     field_mappings: [{ source_key: 'title', target_field_id: 'mapped' }], snapshot: { original: true }, schedule: { enabled: true } };
-  const bindings = { ...api, request: api.service, props: { api_key: 'test-only' },
+  const bindings = { dramaEntry: getDramaCommentEntry(), ...api, request: api.service, props: { api_key: 'test-only' },
     auth: () => ({ authorization: 'Bearer test-only' }),
     baseId: 'base', selection: { baseId: 'base' }, getBaseId: async () => 'base',
     pluginType: 'video_copy_summary', payload, taskId: null,

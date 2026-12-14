@@ -81,5 +81,5 @@ test('搜索页数上限不当成未执行输入，空输出和未知失败数�
   assert.deepEqual(r.stats.map(x => x.label), ['成功', '失败']);
   assert.equal(buildTaskExecutionResult({ status: 1, succeeded: 1 }, { writtenCount: 3 }).status, 'completed');
   assert.equal(buildTaskExecutionResult(null, null).status, 'completed');
-  assert.equal(buildTaskExecutionResult({ duration_seconds: 6 }).executionDurationSeconds, 6);
+  assert.equal(buildTaskExecutionResult({ duration_seconds: 6 }, {}, { kind: 'comment' }).executionDurationSeconds, 6);
 });

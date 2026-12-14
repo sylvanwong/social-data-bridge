@@ -188,9 +188,10 @@ const assertPreparing = value => {
 // 与商品评价接口支持的商品链接域名一致。
 const productReviewHosts = new Set([
   'haohuo.jinritemai.com', 'ecom.douyin.com', 'v.douyin.com',
-  'xiaohongshu.com', 'www.xiaohongshu.com', 'xhslink.com', 'www.xhslink.com',
+  'xiaohongshu.com', 'www.xiaohongshu.com', 'rednote.com', 'www.rednote.com',
+  'xhslink.com', 'www.xhslink.com',
 ]);
-const bareXhsProductLink = /^\s*(?:www\.)?(?:xiaohongshu\.com|xhslink\.com)\//i;
+const bareXhsProductLink = /^\s*(?:www\.)?(?:xiaohongshu\.com|rednote\.com|xhslink\.com)\//i;
 const productReviewLinkWrappers = {
   '(': ')', '[': ']', '{': '}', '（': '）', '【': '】', '<': '>',
   '《': '》', '「': '」', '『': '』', '"': '"', "'": "'", '“': '”', '‘': '’',
@@ -214,7 +215,7 @@ const hasBareXhsProductLink = line => {
 };
 const parseManualProductReviewUrls = text => {
   if (typeof text !== 'string') return [];
-  const tokens = /(?:^|([^a-z0-9@._:/-]))(?:https?:\/\/)?(?:www\.)?(?:xiaohongshu\.com|xhslink\.com)\/[^\s,，。！？；：、?#]*[?#]|([,，\r\n\u2028\u2029])/gi;
+  const tokens = /(?:^|([^a-z0-9@._:/-]))(?:https?:\/\/)?(?:www\.)?(?:xiaohongshu\.com|rednote\.com|xhslink\.com)\/[^\s,，。！？；：、?#]*[?#]|([,，\r\n\u2028\u2029])/gi;
   const urls = new Set();
   let start = 0;
   for (let match; (match = tokens.exec(text));) {

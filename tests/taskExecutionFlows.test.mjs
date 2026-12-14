@@ -90,6 +90,7 @@ test('推荐词续写后沿用原关键词统计和确认写入量，不重复�
   const pendingWrite = { value: null }, taskFeedback = { finish() {}, fail() {}, recordFailure() {} };
   let writeAttempt = 0;
   const run = fn('SearchSuggestions', 'execute', {
+    suggestionSettings: () => '',
     executionResult, latestExecutionResult: executionResult.result, pendingWrite, taskFeedback, disposed: false, loading: {}, collecting: {}, stopRequested: {}, selectedFieldKeys: { value: ['recommendation'] },
     form: { value: { outputType: 1, social_type: 'xhs' } }, mappingDraft: { value: [] }, showToast() {}, assertActive() {},
     fetchSuggestions: async keyword => { if (keyword === 'bad') throw new Error('获取失败'); return [{ recommendation: '1' }, { recommendation: '2' }]; },

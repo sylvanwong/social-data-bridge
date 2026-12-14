@@ -10,7 +10,8 @@ import { createTableConfigSaver, parseTableConfigList } from '@/utils/tableOutpu
 import InputFilterEditor from './InputFilterEditor.vue';
 import { cloneInputFilter, prepareInputFilter, filterRecordIds } from '@/utils/inputFilter.mjs';
 import { bitable, FieldType } from "@lark-base-open/js-sdk";
-import { ElMessage } from "element-plus";
+import TaskResultCard from './TaskResultCard.vue';
+import { ElMessage, ElMessageBox } from "element-plus";
 import { computed, ref, onMounted, onUnmounted, watch, nextTick } from "vue";
 import request, { API_BASE_URL, FEISHU_API_BASE_URL, FEISHU_API_PATH_PREFIX, LEGACY_FEISHU_API_PATH_PREFIX, buildFeishuApiPath, feishuRequest } from '@/utils/request'
 import { useIncrementalTask } from '@/composables/useIncrementalTask'
@@ -78,75 +79,8 @@ const feedback = useTaskFeedback();
 const { toastVisible, toastText, toastType, toastLoading, taskNotice } = feedback;
 const latestProfileResult = ref(null);
 const profileRetry = ref(null);
-const manualCopyLinks = ref('');
-const manualCopyInput = ref(null);
-const copyingFailedInputs = ref(false);
-const copyFailedProfileLinks = async () => {
-  const result = latestProfileResult.value;
-  if (copyingFailedInputs.value || !result?.failedItems.length) return;
-  const links = result.failedItems.map(item => item.url).join('\n');
-  copyingFailedInputs.value = true;
-  try {
-    await navigator.clipboard.writeText(links);
-    if (!componentUnmounted && latestProfileResult.value === result) {
-      manualCopyLinks.value = '';
-      const count = result.failedItems.length;
-      const message = count < result.failed ? `已复制 ${count} 条失败输入` : '已复制失败输入';
-      ElMessage({ message, type: 'success' });
-    }
-  } catch {
-    if (componentUnmounted || latestProfileResult.value !== result) return;
-    manualCopyLinks.value = links;
-    await nextTick();
-    if (componentUnmounted || latestProfileResult.value !== result || manualCopyLinks.value !== links
-      || !latestProfileResultExpanded.value) return;
-    const input = manualCopyInput.value;
-    input?.focus({ preventScroll: true });
-    input?.select();
-    input?.closest('label')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  } finally {
-    copyingFailedInputs.value = false;
-  }
-};
-
-const profileResultStatusLabels = {
-  running: '执行中', success: '全部成功', completed: '已完成', incomplete: '部分完成', partial: '部分失败', stopped: '已停止', failed: '获取失败', interrupted: '任务中断',
-};
-const profileResultStatusLabel = result => {
-  if (result?.status === 'failed' && result.failed === result.inputCount) return '全部失败';
-  return profileResultStatusLabels[result?.status] || '任务结果';
-};
-// 状态标签颜色与任务提示图标一致：成功绿、部分失败橙、失败红，其余中性灰。
-const profileResultTone = result => {
-  if (result?.status === 'success') return 'success';
-  if (result?.status === 'failed' || result?.status === 'interrupted') return 'error';
-  if (['partial', 'incomplete'].includes(result?.status) || (result?.status === 'stopped' && result.failed > 0)) return 'warning';
-  return 'neutral';
-};
-const PROFILE_FAILURE_REASON_LIMIT = 5;
-const profileFailureReasonSummary = result => {
-  const shown = result.failureReasons.slice(0, PROFILE_FAILURE_REASON_LIMIT)
-    .map(({ reason, count }) => `${reason} ${count} 条`).join(' · ');
-  const rest = result.failureReasons.length - PROFILE_FAILURE_REASON_LIMIT;
-  return rest > 0 ? `${shown} 等 ${result.failureReasons.length} 类` : shown;
-};
-const profileResultDuration = seconds => {
-  const minutes = Math.floor(seconds / 60);
-  const remainder = seconds % 60;
-  if (minutes < 60) return minutes ? `${minutes} 分 ${remainder} 秒` : `${seconds} 秒`;
-  const parts = [`${Math.floor(minutes / 60)} 小时`];
-  if (minutes % 60) parts.push(`${minutes % 60} 分`);
-  if (remainder) parts.push(`${remainder} 秒`);
-  return parts.join(' ');
-};
-const formatProfileResultTime = value => {
-  if (!value) return '';
-  const numeric = Number(value);
-  const date = new Date(Number.isFinite(numeric) ? numeric * 1000 : value);
-  if (Number.isNaN(date.getTime())) return '';
-  const time = date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-  return `${date.toLocaleDateString('zh-CN')} ${time}`;
-};
+const originalSettings = ref(null);
+const profileSettings = () => JSON.stringify([formData.value, selectedFieldKeys.value, mappingDraft.value]);
 
 const getDefaultDeadlineDate = () => {
   const date = new Date();
@@ -236,13 +170,6 @@ const taskList = ref([]);
 const taskListLoading = ref(false);
 const pendingTaskRequests = new Set();
 const taskManagerExpanded = ref(false);
-const latestProfileResultExpanded = ref(true);
-const profileFailuresOpen = ref(true);
-watch(latestProfileResult, () => {
-  latestProfileResultExpanded.value = true;
-  profileFailuresOpen.value = true;
-  manualCopyLinks.value = '';
-});
 const isSubmitting = ref(true);
 const hasRecoverableTask = ref(false);
 const pausedWriteCount = ref(0);
@@ -679,6 +606,7 @@ const unwrapApiData = (responseData) => {
     if (responseData.sta !== 0) {
       const error = new Error(responseData.msg || '请求失败');
       error.apiStatus = Number(responseData.sta);
+      if (responseData.data?.retry_after_recharge === true) error.retryAfterRecharge = true;
       throw error;
     }
     return responseData.data || {};
@@ -782,17 +710,25 @@ const readAvailablePosts = async (streamTask) => {
 };
 
 const restoreProfileTask = (task, progressText = '正在恢复未完成的作者作品获取任务...') => {
-  latestProfileResult.value = null;
+  if (!task.retryGeneration) latestProfileResult.value = null;
   activeStreamTask = task;
   activeProfileTaskId.value = task.taskId;
   hasRecoverableTask.value = true;
   loading.value = true;
+  if (feedback.startUnknown) feedback.startUnknown.value = false;
+  if (feedback.startFailed) feedback.startFailed.value = false;
   const status = task.latestStatus;
   isCancelling.value = Number(status?.status) === 3 || status?.status_text === 'cancel_requested' || !!status?.cancel_requested;
   showToast(isCancelling.value ? getStoppingText(task) : progressText, true);
 };
 
 const profileStreamTask = useIncrementalTask({
+  resubmit: (data, task) => sendProfileRequest(data, task),
+  lookupSubmission: async (params, task) => (await feishuRequest({
+    url: profileTaskApiPath(task, '/v1/feishu/social/task'), method: 'get', params,
+    baseURL: task.apiBaseUrl ?? API_BASE_URL,
+    headers: { authorization: `Bearer ${props.api_key}` },
+  })).data,
   requestStop: task => cancelProfileTask(task),
   storageKey: STREAM_TASK_STORAGE_KEY,
   operationTimeoutMs: 180000,
@@ -878,7 +814,8 @@ const profileStreamTask = useIncrementalTask({
     const { retry_generation: generation, retryable_count: count } = status;
     profileRetry.value = Number(status.status) === 1 && count > 0 && Number.isInteger(generation) && generation >= 0
       && task.baseId && task.selectedFieldKeys?.length
-      ? { generation, requestId: '', task: {
+      ? { generation, count, requestId: '', task: {
+        ...(task.submission && { submission: task.submission }),
         taskId: task.taskId, baseId: task.baseId, apiBaseUrl: task.apiBaseUrl, apiPathPrefix: task.apiPathPrefix,
         targetTableId: task.targetTableId, selectedFieldKeys: [...task.selectedFieldKeys],
         fieldMappings: cloneFieldMappings(task.fieldMappings), writeMode: task.writeMode,
@@ -910,13 +847,30 @@ const profileStreamTask = useIncrementalTask({
     profileStopConfirmation.stop();
     clearing.value = false;
     loading.value = false; isCancelling.value = false; activeProfileTaskId.value = ''; activeStreamTask = null;
+    if (error.pointerUnreadable && !task?.taskId) {
+      loading.value = false;
+      hasRecoverableTask.value = true;
+      feedback.restoreFailed(error);
+      return;
+    }
+    if (error.startUnknown) {
+      feedback.showStartIssue(error);
+      hasRecoverableTask.value = true;
+      loading.value = false;
+      return;
+    }
     hasRecoverableTask.value = !!task?.taskId || !!error.taskCreated;
-    if (hasRecoverableTask.value) latestProfileResult.value = null;
-    else if (error.inputFailureResult) latestProfileResult.value = error.inputFailureResult;
+    if (error.taskEnded || error.completedElsewhere) latestProfileResult.value = null;
+    else if (task?.taskId) latestProfileResult.value = {
+      status: 'paused', writtenCount: task.writtenCount, taskId: task.taskId,
+      reason: error.message?.split('\n')[0] || '暂时无法读取任务进度',
+    };
+    else if (error.inputFailureResult && !latestProfileResult.value) latestProfileResult.value = error.inputFailureResult;
     if (error.cause?.requiresReopen) error = error.cause;
     recoveryRequiresReopen.value = !!error.requiresReopen;
     pausedWriteCount.value = task?.taskId && !recoveryRequiresReopen.value
       ? error.unwrittenBatchCount || error.cause?.unwrittenBatchCount || 0 : 0;
+    if (error.completedElsewhere) return feedback.finish(error.message, { type: 'info' });
     feedback.fail(error, { persist: hasRecoverableTask.value, requiresReopen: recoveryRequiresReopen.value });
   },
 });
@@ -941,11 +895,25 @@ const resumeSavedStreamTask = async (endMissingTarget = false, expectedTask) => 
   try {
     const resumed = await profileStreamTask.resume(task => {
       fallbackEndAction = null;
+      if (feedback.restoreIssue) feedback.restoreIssue.value = '';
+      task.restored = true;
+      originalSettings.value = null;
       return restoreProfileTask(task);
-    }, expectedTask, () => { hasRecoverableTask.value = false; });
+    }, expectedTask, () => {
+      hasRecoverableTask.value = false;
+      latestProfileResult.value = null;
+      if (feedback.restoreIssue) feedback.restoreIssue.value = '';
+    }, () => {
+      if (feedback.restoreIssue?.value) {
+        feedback.restoreIssue.value = '';
+        hasRecoverableTask.value = false;
+      }
+    }, endMissingTarget === true && !!feedback.startUnknown?.value);
     if (!componentUnmounted && !resumed) {
       loading.value = false;
-      if (hasRecoverableTask.value) feedback.fail('未读取到当前表格的恢复进度，请核对当前多维表格和已写入结果后重试恢复', { persist: true });
+      if (feedback.restoreIssue?.value && !latestProfileResult.value) {
+        feedback.restoreFailed();
+      } else if (hasRecoverableTask.value) feedback.fail('未读取到当前表格的恢复进度，请核对当前多维表格和已写入结果后重试恢复', { persist: true });
       else hideToast();
     }
     return resumed;
@@ -953,8 +921,40 @@ const resumeSavedStreamTask = async (endMissingTarget = false, expectedTask) => 
     if (componentUnmounted) return;
     hasRecoverableTask.value = true; recoveryRequiresReopen.value = !!error.requiresReopen;
     loading.value = false;
-    feedback.fail(error, { persist: true, requiresReopen: recoveryRequiresReopen.value, fallbackEndAction });
+    if (error.startUnknown) {
+      if (error.startSettings) originalSettings.value = error.startSettings;
+      feedback.showStartIssue(error);
+      return;
+    }
+    if (error.startRejected) {
+      feedback.startUnknown.value = false;
+      feedback.startFailed.value = error.previous;
+      hasRecoverableTask.value = error.previous;
+      feedback.fail(error, { persist: true });
+      return;
+    }
+    if (!latestProfileResult.value && !recoveryRequiresReopen.value && !error.endMissingTarget && !fallbackEndAction) feedback.restoreFailed(error);
+    else feedback.fail(error, { persist: true, requiresReopen: recoveryRequiresReopen.value, fallbackEndAction });
   } finally { if (!componentUnmounted) isSubmitting.value = false; }
+};
+
+const sendProfileRequest = async (input, snapshot) => {
+  const response = await feishuRequest({
+    url: profileTaskApiPath(snapshot, '/v1/feishu/social/task'), method: 'post',
+    baseURL: snapshot.apiBaseUrl ?? API_BASE_URL,
+    headers: { authorization: `Bearer ${props.api_key}` }, data: input,
+  });
+  if (response.data?.sta !== 0 && response.data?.data?.invalid_items?.length) {
+    const error = new Error(response.data.msg);
+    const data = response.data.data;
+    error.inputFailureResult = buildProfileTaskResult({
+      status: 1, ...data, input_count: data.invalid_url_count ?? data.invalid_items.length,
+    }, snapshot);
+    throw error;
+  }
+  const data = unwrapApiData(response.data);
+  if (input.retry_task_id && data.task_id !== input.retry_task_id) throw new Error('续跑任务与原任务不一致，请重试');
+  return { ...snapshot, taskId: data.task_id, ...(data.submission_state === 'accepted' && { receiptAccepted: true }) };
 };
 
 const postProfileTask = async (targetTableId = '', urlText = '', taskConfig = {}) => {
@@ -962,27 +962,16 @@ const postProfileTask = async (targetTableId = '', urlText = '', taskConfig = {}
   const selectedFields = [...(taskConfig.selectedFieldKeys || selectedFieldKeys.value)];
   const fieldMappings = cloneFieldMappings(taskConfig.fieldMappings || mappingDraft.value);
   const writeMode = taskConfig.writeMode || formData.value.writeMode || 'upsert';
-  await profileStreamTask.submit(async () => {
-    const response = await feishuRequest({ url: buildFeishuApiPath('/v1/feishu/social/task'), method: 'post',
-      headers: { authorization: `Bearer ${props.api_key}` },
-      data: {
-        url: urlText,
-        work_fetch_range: normalizeWorkFetchRange(formData.value.workFetchRange),
-        selected_field_keys: selectedFields,
-      } });
-    if (response.data?.sta !== 0 && response.data?.data?.invalid_items?.length) {
-      const error = new Error(response.data.msg);
-      const data = response.data.data;
-      error.inputFailureResult = buildProfileTaskResult({
-        status: 1, ...data, input_count: data.invalid_url_count ?? data.invalid_items.length,
-      }, taskConfig);
-      throw error;
-    }
-    const data = unwrapApiData(response.data);
-    return { taskId: data.task_id, targetTableId, executionStartedAt: taskConfig.executionStartedAt,
+  const snapshot = { targetTableId, executionStartedAt: taskConfig.executionStartedAt,
       selectedFieldKeys: selectedFields, fieldMappings, writeMode, pendingWrite: false,
       apiBaseUrl: FEISHU_API_BASE_URL, apiPathPrefix: FEISHU_API_PATH_PREFIX };
-  }, task => restoreProfileTask(task, '任务已创建，正在准备获取作者作品…'));
+  const range = normalizeWorkFetchRange(formData.value.workFetchRange);
+  const input = { url: urlText, work_fetch_range: range, selected_field_keys: selectedFields };
+  await profileStreamTask.submit(async submission => {
+    const task = await sendProfileRequest({ ...submission, ...input }, snapshot);
+    if (task.taskId) taskConfig.onAccepted?.();
+    return task;
+  }, task => restoreProfileTask(task, '任务已创建，正在准备获取作者作品…'), taskConfig.replace, snapshot, input, taskConfig.settings);
 };
 
 const cancelProfileTask = async (savedTask) => {
@@ -1328,7 +1317,7 @@ const buildTaskPayload = async (inputFilter, config = taskDialogForm.value) => {
   };
 };
 
-const submitProfileUrls = async (urlList, targetTableId, executionStartedAt) => {
+const submitProfileUrls = async (urlList, targetTableId, executionStartedAt, replace = false) => {
   if (urlList.length === 0) {
     loading.value = false;
     showCompletionToast('没有可处理的作者主页链接', { empty: true });
@@ -1336,25 +1325,33 @@ const submitProfileUrls = async (urlList, targetTableId, executionStartedAt) => 
   }
 
   loading.value = true;
+  if (replace && !await confirmReplacement()) {
+    loading.value = false;
+    return;
+  }
+  if (replace) feedback.clearNotice();
   const urlText = urlList.join('\n');
 
   try {
     showToast('正在保存作者作品获取配置...', true);
     await saveTableOutputConfig();
     showToast('正在提交作者作品获取任务...', true);
+    const settings = profileSettings();
     await postProfileTask(targetTableId, urlText, {
-      executionStartedAt,
+      executionStartedAt, replace, settings,
+      onAccepted: () => { if (!componentUnmounted) originalSettings.value = settings; },
       fieldMappings: cloneFieldMappings(mappingDraft.value),
       writeMode: formData.value.writeMode,
     });
+    if (!componentUnmounted && feedback.startUnknown?.value) originalSettings.value = settings;
   } catch (error) {
     loading.value = false;
     throw error;
   }
 };
 
-const handleImmediateSubmit = async () => {
-  if (hasRecoverableTask.value) return resumeSavedStreamTask();
+const handleImmediateSubmit = async (replace = false) => {
+  if (hasRecoverableTask.value && !replace) return resumeSavedStreamTask();
   if (isSubmitting.value || loading.value) {
     return;
   }
@@ -1370,7 +1367,8 @@ const handleImmediateSubmit = async () => {
     }
 
     loading.value = true;
-    feedback.begin(`正在启动作者作品获取...${TASK_TOAST_SUFFIX}`);
+    const begin = replace ? feedback.progress : feedback.begin;
+    begin(`正在启动作者作品获取...${TASK_TOAST_SUFFIX}`);
     await nextTick();
     showToast(`正在读取作者主页与作品范围...${TASK_TOAST_SUFFIX}`, true);
     const sourceTable = formData.value.mode === 'table' ? await bitable.base.getActiveTable() : null;
@@ -1414,7 +1412,7 @@ const handleImmediateSubmit = async () => {
         onProgress: showProfileFieldProgress,
       });
       if (isValid) {
-        await submitProfileUrls(urlList, formData.value.targetTableId, executionStartedAt);
+        await submitProfileUrls(urlList, formData.value.targetTableId, executionStartedAt, replace);
       } else {
         loading.value = false;
         showCompletionToast('目标字段校验未通过，任务未开始', { type: 'error' });
@@ -1422,12 +1420,16 @@ const handleImmediateSubmit = async () => {
       return;
     }
 
-    await submitProfileUrls(urlList, '', executionStartedAt);
+    await submitProfileUrls(urlList, '', executionStartedAt, replace);
   } catch (error) {
-    console.error('提交博主作品获取任务失败:', error);
     loading.value = false;
     recoveryRequiresReopen.value = !!error.requiresReopen;
-    feedback.fail(error, { persist: hasRecoverableTask.value, requiresReopen: recoveryRequiresReopen.value });
+    if (replace && error.startRejected) {
+      feedback.showStartIssue({ restoreOnly: true, message: `未能开始新任务，${error.message}` });
+      return;
+    }
+    if (replace && !feedback.startUnknown?.value) feedback.startFailed.value = true;
+    feedback.fail(replace ? `未能开始新任务，${error.message}` : error, { persist: hasRecoverableTask.value, requiresReopen: recoveryRequiresReopen.value });
   } finally {
     isSubmitting.value = false;
   }
@@ -1444,34 +1446,45 @@ const taskActionState = computed(() => {
 
 const canRetryProfilePages = computed(() => {
   const taskId = profileRetry.value?.task.taskId;
-  return !!taskId && taskId === latestProfileResult.value?.taskId && formData.value.executionMode === 'immediate';
+  return !!taskId && !hasRecoverableTask.value && taskId === latestProfileResult.value?.taskId && formData.value.executionMode === 'immediate';
 });
 
 const resumeFailedProfilePages = async () => {
   if (componentUnmounted || !canRetryProfilePages.value || taskActionState.value !== 'idle') return;
   const retry = profileRetry.value;
+  const previousFailed = latestProfileResult.value.failed;
+  if (retry.count < previousFailed) {
+    try {
+      await ElMessageBox.confirm(`${previousFailed} 项失败，其中 ${retry.count} 项可重试。已成功的数据会保留。`, '重试失败项', {
+        confirmButtonText: '重试', cancelButtonText: '取消',
+      });
+    } catch { return; }
+    if (componentUnmounted || retry !== profileRetry.value || !canRetryProfilePages.value || taskActionState.value !== 'idle') return;
+  }
   isSubmitting.value = true;
   feedback.begin('正在提交重试…');
   try {
-    await profileStreamTask.submit(async () => {
-      const { baseId } = await bitable.base.getSelection();
-      if (componentUnmounted) throw new Error('页面已关闭');
-      if (baseId !== retry.task.baseId) throw new Error('请回到原多维表格后继续');
-      retry.requestId ||= globalThis.crypto.randomUUID();
-      const response = await feishuRequest({
-        url: profileTaskApiPath(retry.task, '/v1/feishu/social/task'),
-        method: 'post',
-        baseURL: retry.task.apiBaseUrl ?? API_BASE_URL,
-        headers: { authorization: `Bearer ${props.api_key}` },
-        data: { retry_task_id: retry.task.taskId, retry_generation: retry.generation, retry_request_id: retry.requestId },
-      });
-      const data = unwrapApiData(response.data);
-      if (data.task_id !== retry.task.taskId) throw new Error('续跑任务与原任务不一致，请重试');
-      return { ...retry.task, retryGeneration: retry.generation + 1 };
-    }, task => restoreProfileTask(task, '正在重试失败输入…'));
+    const snapshot = { ...retry.task, previousFailed, retryGeneration: retry.generation + 1 };
+    const input = { retry_task_id: retry.task.taskId, retry_generation: retry.generation,
+      retry_request_id: retry.requestId ||= globalThis.crypto.randomUUID() };
+    await profileStreamTask.submit(() => sendProfileRequest(input, snapshot),
+      task => restoreProfileTask(task, '正在重试失败项…'), false, snapshot, input, originalSettings.value);
   } finally {
     if (!componentUnmounted) isSubmitting.value = false;
   }
+};
+
+const confirmReplacement = async () => {
+  feedback.hide();
+  try {
+    const message = feedback.restoreIssue?.value
+      ? '上次任务可能仍在运行。新任务的进度仅保留在当前页面，请勿关闭或刷新。'
+      : '开始后将无法恢复上次任务，已写入的数据会保留。';
+    await ElMessageBox.confirm(message, '确定开始新任务？', {
+      confirmButtonText: '开始新任务', cancelButtonText: '取消',
+    });
+    return !componentUnmounted;
+  } catch { return false; }
 };
 
 const handleTaskAction = () => {
@@ -1508,10 +1521,6 @@ const buildTaskSummary = (task) => {
 
 const toggleTaskManager = () => {
   taskManagerExpanded.value = !taskManagerExpanded.value;
-};
-
-const toggleLatestProfileResult = () => {
-  latestProfileResultExpanded.value = !latestProfileResultExpanded.value;
 };
 
 const updateTaskInList = (taskId, patch = {}) => {
@@ -2036,7 +2045,7 @@ watch(
       <span class="sub-page-title">获取作者作品</span>
     </div>
     <div class="form-card">
-      <div class="execution-config" :inert="taskActionState !== 'idle' ? '' : null" :aria-busy="taskActionState !== 'idle'">
+      <div class="execution-config" :inert="(loading || isSubmitting) ? '' : null" :aria-busy="loading || isSubmitting">
       <div class="section-heading"><span class="section-step">1</span><span>获取设置</span></div>
       <div class="group-label">作者主页链接来源</div>
       <el-radio-group v-model="formData.mode" class="source-mode-radio radio-block">
@@ -2245,8 +2254,17 @@ watch(
 
       </div>
 
-      <p v-if="taskNotice" class="sub-hint profile-task-notice">{{ taskNotice }}</p>
+      <template v-if="taskActionState === 'recoverable' && (feedback.startUnknown?.value || (feedback.startFailed?.value && taskNotice))">
+        <p v-if="formData.executionMode === 'immediate' || taskNotice !== '暂未查到任务，请稍后重试或开始新任务。'" class="sub-hint" role="status">{{ taskNotice || '任务启动异常，请重试' }}</p>
+      </template>
+      <p v-else-if="taskActionState === 'recoverable' && !latestProfileResult && feedback.restoreIssue?.value" class="sub-hint" role="status">
+        <strong>未能恢复上次任务</strong><br />{{ feedback.restoreIssue.value }}
+      </p>
+      <p v-else-if="taskNotice && latestProfileResult?.status !== 'paused'" class="sub-hint profile-task-notice">{{ taskNotice }}</p>
       <div v-if="formData.executionMode === 'immediate'" class="action-group">
+        <p v-if="taskActionState === 'recoverable' && !feedback.startFailed?.value && originalSettings && originalSettings !== profileSettings()" class="sub-hint">
+          {{ feedback.startUnknown?.value ? '重试' : pausedWriteCount ? '继续写入' : '恢复任务' }}将沿用上次的设置
+        </p>
         <p v-if="taskActionState === 'recoverable' && !feedback.missingTargetAction?.value && pausedWriteCount && !recoveryRequiresReopen" class="sub-hint">本批还有 {{ pausedWriteCount }} 条作品待写入。</p>
         <el-button
           class="commit-btn"
@@ -2254,11 +2272,8 @@ watch(
           :loading="taskActionState === 'submitting' || taskActionState === 'stopping' || taskActionState === 'clearing'"
           :disabled="taskActionState === 'submitting' || taskActionState === 'stopping' || taskActionState === 'clearing' || recoveryRequiresReopen"
           @click="handleTaskAction"
-        >{{ feedback.endingMissingTarget?.value ? '正在结束任务…' : taskActionState === 'clearing' ? '执行中…' : taskActionState === 'submitting' ? '准备中…' : taskActionState === 'stopping' ? '正在停止…' : taskActionState === 'running' ? '停止任务' : recoveryRequiresReopen ? '请重新进入插件恢复' : taskActionState === 'recoverable' ? (feedback.missingTargetAction?.value ? '结束本次任务' : pausedWriteCount ? '继续写入' : '恢复任务') : '立即执行' }}</el-button>
-        <template v-if="taskActionState === 'recoverable' && feedback.endPausedAction?.value">
-          <el-button class="append-end-write-btn" @click="resumeSavedStreamTask('paused')">结束本次任务</el-button>
-          <p class="sub-hint">已写入的数据会保留，未写入的结果将无法继续写入。</p>
-        </template>
+        >{{ feedback.endingMissingTarget?.value ? '正在结束任务…' : taskActionState === 'clearing' ? '执行中…' : taskActionState === 'submitting' ? '准备中…' : taskActionState === 'stopping' ? '正在停止…' : taskActionState === 'running' ? '停止任务' : recoveryRequiresReopen ? '请重新进入插件恢复' : taskActionState === 'recoverable' ? (feedback.startUnknown?.value ? '重试' : feedback.progressChanged?.value ? '重新查询' : feedback.missingTargetAction?.value ? '结束本次任务' : feedback.startFailed?.value ? '恢复上次任务' : pausedWriteCount ? '继续写入' : '恢复任务') : '立即执行' }}</el-button>
+        <el-button v-if="taskActionState === 'recoverable' && !feedback.missingTargetAction?.value" class="append-end-write-btn" @click="handleImmediateSubmit(true)">开始新任务</el-button>
       </div>
 
       <div v-else class="schedule-inline-panel">
@@ -2371,78 +2386,10 @@ watch(
       </div>
     </div>
 
-    <div v-if="latestProfileResult" class="task-manager profile-result-manager">
-      <div
-        class="task-manager-header"
-        :class="{ expanded: latestProfileResultExpanded }"
-        @click="toggleLatestProfileResult"
-      >
-        <div class="task-manager-header-left">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M9 3h6"></path>
-            <path d="M9 3a3 3 0 0 0 6 0"></path>
-            <rect x="4" y="5" width="16" height="16" rx="2"></rect>
-            <path d="m8 13 2 2 5-5"></path>
-          </svg>
-          <span>本次执行结果</span>
-          <span class="task-count profile-result-status" :class="`is-${profileResultTone(latestProfileResult)}`">{{ profileResultStatusLabel(latestProfileResult) }}</span>
-        </div>
-        <div class="expand-arrow">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polyline points="6 9 12 15 18 9"></polyline>
-          </svg>
-        </div>
-      </div>
-
-      <div class="task-list profile-result-list" :class="{ active: latestProfileResultExpanded }">
-        <div>
-          <div aria-live="polite">
-            <p class="profile-result-count">
-              <span class="profile-result-stat">成功 {{ latestProfileResult.succeeded }} 条</span>
-              <span class="profile-result-stat"> · <span :class="{ 'profile-result-failed-count': latestProfileResult.failed > 0 }">失败 {{ latestProfileResult.failed }} 条</span></span>
-              <span v-if="latestProfileResult.skippedCount > 0" class="profile-result-stat"> · 未执行 {{ latestProfileResult.skippedCount }} 条</span>
-              <span v-if="latestProfileResult.unprocessedCount > 0" class="profile-result-stat"> · 未完成 {{ latestProfileResult.unprocessedCount }} 条</span>
-            </p>
-            <p class="profile-result-info">已写入 {{ latestProfileResult.writtenCount }} 条作品</p>
-          </div>
-          <p v-if="latestProfileResult.reason" class="profile-result-reason" :class="`is-${profileResultTone(latestProfileResult)}`">{{ latestProfileResult.reason }}</p>
-          <p v-if="latestProfileResult.scopeWarning" class="profile-result-scope-warning">{{ latestProfileResult.scopeWarningText || latestProfileResult.scopeWarning }}</p>
-          <p v-if="latestProfileResult.rerunHint" class="profile-result-hint">{{ latestProfileResult.rerunHint }}</p>
-          <details v-if="latestProfileResult.failedItems.length" class="profile-result-failures" :open="profileFailuresOpen" @toggle="profileFailuresOpen = $event.target.open">
-            <summary>
-              <span>查看失败输入（{{ latestProfileResult.failedItems.length }}）</span>
-              <span class="expand-arrow">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <polyline points="6 9 12 15 18 9"></polyline>
-                </svg>
-              </span>
-            </summary>
-            <p v-if="latestProfileResult.failedItems.length > 1" class="profile-result-reasons">失败原因：{{ profileFailureReasonSummary(latestProfileResult) }}</p>
-            <ul>
-              <li v-for="(item, index) in latestProfileResult.failedItems.slice(0, 5)" :key="index">
-                <span>{{ item.url }}</span>
-                <span class="profile-result-failure-reason">{{ item.reason }}</span>
-              </li>
-            </ul>
-            <p v-if="latestProfileResult.failedItems.length > 5">已返回 {{ latestProfileResult.failedItems.length }} 条失败明细，展示前 5 条</p>
-            <p v-else-if="latestProfileResult.failedItems.length < latestProfileResult.failed">已返回 {{ latestProfileResult.failedItems.length }} 条失败明细</p>
-          </details>
-          <p v-else-if="latestProfileResult.failed" class="profile-result-time">本次任务未返回失败输入明细。</p>
-          <div v-if="latestProfileResult.failed > 0" class="profile-result-actions">
-            <el-button link type="primary" :disabled="!canRetryProfilePages || taskActionState !== 'idle'" @click="resumeFailedProfilePages">重试失败输入</el-button>
-            <el-button link type="primary" :disabled="copyingFailedInputs || !latestProfileResult.failedItems.length" @click="copyFailedProfileLinks">复制失败输入</el-button>
-          </div>
-          <label v-if="manualCopyLinks" class="profile-result-copy-fallback">请手动复制失败输入
-            <textarea ref="manualCopyInput" readonly :value="manualCopyLinks" @focus="$event.target.select()" />
-          </label>
-          <p v-if="canRetryProfilePages" class="profile-result-hint">可重试的输入会从失败页接着获取，已成功的页会保留。</p>
-          <p v-if="latestProfileResult.finishedAt" class="profile-result-time profile-result-timing">
-            <span v-if="latestProfileResult.executionDurationSeconds != null">执行耗时 {{ profileResultDuration(latestProfileResult.executionDurationSeconds) }}</span>
-            <span>结束于 {{ formatProfileResultTime(latestProfileResult.finishedAt) }}</span>
-          </p>
-        </div>
-      </div>
-    </div>
+    <TaskResultCard :result="latestProfileResult" kind="profile"
+      :retryable="canRetryProfilePages" :busy="taskActionState !== 'idle'"
+      :settings-changed="!originalSettings || originalSettings !== profileSettings()"
+      @present="feedback.present" @retry="resumeFailedProfilePages" />
 
     <div class="task-manager">
       <div
@@ -3516,8 +3463,7 @@ watch(
   transition: transform 0.2s ease;
 }
 
-.task-manager-header.expanded .expand-arrow,
-.profile-result-failures[open] > summary .expand-arrow {
+.task-manager-header.expanded .expand-arrow {
   transform: rotate(180deg);
 }
 
@@ -3689,45 +3635,6 @@ watch(
   }
 }
 .sub-page { font-family: var(--app-font-family); }
-.profile-result-list > div { background: #fff; }
-.profile-result-status { color: #646A73; }
-.profile-result-status.is-success { color: #087A32; }
-.profile-result-status.is-warning,
-.profile-result-reason.is-warning,
-.profile-result-failed-count { color: #A64B00; }
-.profile-result-status.is-error,
-.profile-result-reason.is-error { color: #B42327; }
-.profile-result-list.active { max-height: none; }
-.profile-result-failures { margin-top: 8px; font-size: var(--app-font-size-body); line-height: 20px; overflow-wrap: anywhere; }
-.profile-result-failures summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; }
-.profile-result-failures summary::-webkit-details-marker { display: none; }
-.profile-result-failures summary .expand-arrow { display: flex; flex-shrink: 0; }
-.profile-result-failures ul { margin: 8px 0; padding: 0; list-style-type: none; }
-.profile-result-failures li + li { margin-top: 8px; }
-.profile-result-failure-reason { display: block; }
-.profile-result-failure-reason, .profile-result-failures p { color: #646A73; font-size: var(--app-font-size-caption); line-height: 18px; }
-.profile-result-failures p { margin: 8px 0; }
-.profile-result-failures .profile-result-reasons { color: #1d2129; }
-.profile-result-actions {
-  display: flex; align-items: center; gap: var(--app-space-control); margin-top: var(--app-space-control);
-}
-.profile-result-actions :deep(.el-button + .el-button) { margin-left: 0; }
-.profile-result-copy-fallback { display: block; margin-top: 8px; color: #646A73; font-size: var(--app-font-size-caption); line-height: 18px; }
-.profile-result-copy-fallback textarea {
-  display: block; box-sizing: border-box; width: 100%; min-height: 72px; margin-top: 4px; padding: 8px 12px;
-  border: 1px solid #E5E6EB; border-radius: 6px; outline: none; background: #fff; color: #1d2129;
-  font: inherit; font-size: var(--app-font-size-caption); line-height: 18px; resize: vertical;
-}
-.profile-result-copy-fallback textarea:focus { border-color: #86909C; }
-.profile-result-count { margin: 0; color: #1d2129; font-size: var(--app-font-size-body); font-weight: var(--app-font-weight-regular); line-height: 20px; }
-.profile-result-stat { display: inline-block; white-space: pre; }
-.profile-result-failed-count { font-weight: var(--app-font-weight-semibold); }
-.profile-result-info { margin: 4px 0 0; font-size: 14px; line-height: 20px; }
-.profile-result-time, .profile-result-reason { margin: 8px 0 0; color: #646A73; font-size: 12px; line-height: 18px; }
-.profile-result-timing { display: flex; flex-direction: column; gap: 4px; }
-.profile-result-reason { overflow-wrap: anywhere; }
-.profile-result-scope-warning { margin: 8px 0 0; color: #A64B00; font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
-.profile-result-hint { margin: 4px 0 0; color: #646A73; font-size: 12px; line-height: 18px; }
 .profile-task-feedback :deep(.task-feedback-loading .task-feedback-text) { white-space: pre-line; }
 .section-heading { font-size: var(--app-font-size-section); font-weight: var(--app-font-weight-medium); line-height: 22px; }
 .group-label, .c-label { margin-bottom: 8px; font-size: var(--app-font-size-body); font-weight: var(--app-font-weight-medium); line-height: 20px; }

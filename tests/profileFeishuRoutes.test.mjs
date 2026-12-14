@@ -30,7 +30,7 @@ function fixture(task = { taskId: 'old-task' }) {
     profileStopConfirmation: { start: (...args) => confirmations.push(args), stop() {} },
     profileStreamTask: { getActiveTask: () => activeTask, submit: async create => { submitted = await create(); } },
   };
-  const names = ['STREAM_RESULT_LIMIT', 'profileTaskApiPath', 'unwrapApiData', 'getProfileTaskStatus', 'readAvailablePosts', 'postProfileTask', 'cancelProfileTask'];
+  const names = ['STREAM_RESULT_LIMIT', 'profileTaskApiPath', 'unwrapApiData', 'getProfileTaskStatus', 'readAvailablePosts', 'sendProfileRequest', 'postProfileTask', 'cancelProfileTask'];
   const helpers = names.map(name => {
     const node = declarations.find(item => item.id.name === name);
     assert.ok(node, `${name} 应使用任务保存的请求来源`);
@@ -65,14 +65,10 @@ test('停止已确认后，旧状态请求不能把终态回退为运行中', as
   assert.equal(status.cancel_requested, true);
 });
 
-test('本次执行结果使用现有面板并默认展开', () => {
+test('作者作品结果位于定时管理前，重试与当前表单分开', () => {
   const template = parse(fs.readFileSync(new URL('../src/components/ProfileFetch.vue', import.meta.url), 'utf8')).descriptor.template.content;
-  assert.match(template, /class="task-manager profile-result-manager"/);
-  assert.match(template, /latestProfileResultExpanded/);
-  assert.match(template, /class="task-list profile-result-list"/);
-  assert.match(template, /本次执行结果/);
-  const script = parse(fs.readFileSync(new URL('../src/components/ProfileFetch.vue', import.meta.url), 'utf8')).descriptor.scriptSetup.content;
-  assert.match(script, /const latestProfileResultExpanded = ref\(true\)/);
+  assert.match(template, /<TaskResultCard :result="latestProfileResult"[\s\S]+@retry="resumeFailedProfilePages"[\s\S]+class="task-manager"/);
+  assert.doesNotMatch(template, /复制失败输入|重试失败输入/);
 });
 
 test('作者作品页面进入时只检查未完成任务，不读取账号最近结果', () => {

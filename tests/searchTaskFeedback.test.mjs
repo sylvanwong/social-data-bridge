@@ -47,7 +47,7 @@ function fixture(t, page, taskName, overrides = {}) {
     if (!node) return undefined;
     return new Function(...Object.keys(bindings), `return (${source.slice(node.start, node.end)});`)(...Object.values(bindings));
   }
-  for (const name of ['keywordTaskApiPath', 'bloggerTaskApiPath', 'hideToast', 'showToast', 'showCompletionToast', 'getStoppingText', 'showFieldProgress', 'restoreTask', 'resumeSavedTask', 'postSearchTask', 'getSearchData']) {
+  for (const name of ['keywordTaskApiPath', 'sendKeywordRequest', 'bloggerTaskApiPath', 'hideToast', 'showToast', 'showCompletionToast', 'getStoppingText', 'showFieldProgress', 'restoreTask', 'resumeSavedTask', 'postSearchTask', 'getSearchData']) {
     const fn = handler(name); if (fn) bindings[name] = fn;
   }
   const callbacks = Object.fromEntries(declarations.find(n => n.id.name === taskName).init.arguments[0].properties

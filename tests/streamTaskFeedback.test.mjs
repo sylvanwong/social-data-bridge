@@ -59,7 +59,7 @@ function fixture(t, page, taskName, overrides = {}) {
   const declarations = parseJS(source, { sourceType: 'module' }).program.body
     .filter(n => n.type === 'VariableDeclaration').flatMap(n => n.declarations);
   const notifications = [];
-  const bindings = { latestExecutionResult: ref(null), buildTaskExecutionResult,
+  const bindings = { originalSettings: ref(null), profileSettings: () => '', latestExecutionResult: ref(null), buildTaskExecutionResult,
     ...loadRequestModule(),
     readRecordIds, readUniqueSourceLinks, feedback, ...feedback, toastLoading: ref(false), ref, nextTick, toastTimer: null,
     setTimeout, clearTimeout, console: { error() {}, log() {} },
@@ -93,7 +93,7 @@ function fixture(t, page, taskName, overrides = {}) {
     if (!node) return undefined;
     return new Function(...Object.keys(bindings), `return (${source.slice(node.start, node.end)});`)(...Object.values(bindings));
   }
-  for (const name of ['profileTaskApiPath', 'seriesTaskApiPath', 'commentTaskApiPath', 'unwrapApiData', 'hideToast', 'showToast', 'showCompletionToast', 'finishToast', 'getStoppingText', 'stoppedCommentProgress', 'getStreamProgressText', 'showProfileFieldProgress', 'restoreProfileTask', 'restoreSeriesTask']) {
+  for (const name of ['profileTaskApiPath', 'seriesTaskApiPath', 'commentTaskApiPath', 'unwrapApiData', 'sendProfileRequest', 'hideToast', 'showToast', 'showCompletionToast', 'finishToast', 'getStoppingText', 'stoppedCommentProgress', 'getStreamProgressText', 'showProfileFieldProgress', 'restoreProfileTask', 'restoreSeriesTask']) {
     const fn = handler(name); if (fn) bindings[name] = fn;
   }
   const callbacks = Object.fromEntries(declarations.find(n => n.id.name === taskName).init.arguments[0].properties
@@ -565,6 +565,30 @@ test('作者作品有失败或已停止时，浮层追加已知未执行条数',
   }
 });
 
+test('作者作品取消开始新任务后保留原失败原因和恢复入口，确认后再清除', async t => {
+  let confirm = false, submitted = 0;
+  const { feedback, bindings, handler } = fixture(t, 'ProfileFetch', 'profileStreamTask', {
+    ElMessageBox: { async confirm() { if (!confirm) throw new Error('cancel'); } },
+    saveTableOutputConfig: async () => {},
+    postProfileTask: async () => { submitted++; },
+  });
+  bindings.confirmReplacement = handler('confirmReplacement');
+  bindings.submitProfileUrls = handler('submitProfileUrls');
+  bindings.hasRecoverableTask.value = true;
+  const message = '未能开始新任务，积分不足';
+  feedback.showStartIssue({ restoreOnly: true, message });
+  const start = handler('handleImmediateSubmit');
+  await start(true);
+  assert.equal(submitted, 0);
+  assert.equal(feedback.taskNotice.value, message);
+  assert.equal(feedback.startFailed.value, true);
+  assert.equal(feedback.toastVisible.value, false);
+  confirm = true;
+  await start(true);
+  assert.equal(submitted, 1);
+  assert.equal(feedback.taskNotice.value, '');
+});
+
 test('作者作品从点击立即执行开始计时，准备和提交期间的等待计入原任务快照', async t => {
   let now = Date.parse('2026-11-24T09:00:00Z');
   const clickedAt = now;
@@ -668,5 +692,78 @@ for (const [page, taskName] of pages.slice(1)) {
     bindings.getRecordIdListByScope = handler('getRecordIdListByScope');
     await handler('commit')();
     assert.deepEqual(submitted, [links[0], links[3]]);
+  });
+}
+
+test('作者作品仅部分可重试时确认，取消保留旧卡，确认后使用原任务', async t => {
+  const result = { taskId: 'old', failed: 5, writtenCount: 268 };
+  const retry = { task: { taskId: 'old', baseId: 'base', cursor: 'original', targetTableId: 'A' }, generation: 0, count: 3 };
+  let confirmed = false, requested = 0, resumed;
+  const f = fixture(t, 'ProfileFetch', 'profileStreamTask', {
+    taskActionState: ref('idle'), canRetryProfilePages: ref(true), profileRetry: ref(retry),
+    latestProfileResult: ref(result), bitable: { base: { getSelection: async () => ({ baseId: 'base' }) } },
+    ElMessageBox: { async confirm(msg, title) {
+      assert.equal(title, '重试失败项');
+      assert.equal(msg, '5 项失败，其中 3 项可重试。已成功的数据会保留。');
+      if (!confirmed) throw new Error('cancel');
+    } },
+    profileStreamTask: { submit: async create => { resumed = await create(); } },
+    request: async config => {
+      requested++;
+      assert.equal(config.data.retry_task_id, 'old');
+      return { data: { sta: 0, data: { task_id: 'old' } } };
+    },
+  });
+  const run = f.handler('resumeFailedProfilePages');
+  await run();
+  assert.equal(requested, 0);
+  assert.equal(f.bindings.latestProfileResult.value.writtenCount, 268);
+  confirmed = true;
+  await run();
+  assert.equal(requested, 1);
+  assert.equal(resumed.previousFailed, 5);
+  assert.equal(resumed.cursor, 'original');
+  assert.equal(resumed.targetTableId, 'A');
+});
+
+test('可见结果不重复提示，重试无改善仍提示。屏外提示按状态消失且不覆盖新操作', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { feedback: f } = fixture(t, 'ProfileFetch', 'profileStreamTask');
+  f.finish('已完成');
+  f.present({ visible: true, tone: 'success', brief: '已写入 326 条作品' });
+  assert.equal(f.toastVisible.value, false);
+  f.present({ visible: false, tone: 'success', brief: '已写入 326 条作品' });
+  t.mock.timers.tick(2999);
+  assert.equal(f.toastVisible.value, true);
+  t.mock.timers.tick(1);
+  assert.equal(f.toastVisible.value, false);
+  f.present({ visible: true, tone: 'warning', brief: '部分失败', retryNotice: '重试完成，仍有 5 位作者的作品获取失败' });
+  assert.match(f.toastText.value, /重试完成/);
+  t.mock.timers.tick(4999);
+  assert.equal(f.toastVisible.value, true);
+  t.mock.timers.tick(1);
+  assert.equal(f.toastVisible.value, false);
+  f.begin('正在准备');
+  f.present({ visible: true, tone: 'success', brief: '旧结果' });
+  assert.match(f.toastText.value, /正在准备/);
+  assert.equal(f.toastVisible.value, true);
+});
+
+for (const [page, owner] of [['KeywordSearch', 'keywordStreamTask'], ['ProfileFetch', 'profileStreamTask']]) {
+  test(page + '：另一窗口推进或已完成时不生成旧任务暂停卡', async t => {
+    const { feedback, callbacks, bindings } = fixture(t, page, owner, {
+      activeKeywordTaskId: ref('old'), requiresReopen: ref(false),
+    });
+    const task = { taskId: 'old', writtenCount: 0 };
+    await callbacks.onError(Object.assign(new Error('任务进度已变化，请重新查询'), { taskEnded: true, stopPolling: true }), task);
+    assert.equal(bindings.latestExecutionResult.value, null);
+    assert.equal(bindings.latestProfileResult.value, null);
+    assert.equal(feedback.progressChanged.value, true);
+    assert.equal(bindings.hasRecoverableTask.value, true);
+    assert.doesNotMatch(feedback.toastText.value, /已暂停/);
+    await callbacks.onError(Object.assign(new Error('任务已在其他窗口结束'), { completedElsewhere: true }));
+    assert.equal(bindings.hasRecoverableTask.value, false);
+    assert.equal(feedback.progressChanged.value, false);
+    assert.equal(feedback.toastType.value, 'info');
   });
 }

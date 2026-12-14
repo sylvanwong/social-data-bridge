@@ -1,12 +1,12 @@
 <script setup>
-import TaskExecutionResult from './TaskExecutionResult.vue';
+import TaskResultCard from './TaskResultCard.vue';
 import { useTaskExecutionResult } from '../composables/useTaskExecutionResult.mjs';
 import { parseTableConfigList } from '../utils/tableOutputConfig.mjs';
 import TaskFeedback from './TaskFeedback.vue';
 import { useTaskFeedback } from '@/composables/useTaskFeedback.mjs';
 import { bitable, DateFormatter, FieldType } from '@lark-base-open/js-sdk';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
-import { ElMessage } from 'element-plus';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import { feishuRequest, buildFeishuApiPath } from '@/utils/request';
 import { getDefaultSelectedFieldKeys, useSocialData } from '@/composables/useSocialData';
 
@@ -58,7 +58,7 @@ let tableFieldsError = null;
 const loading = ref(false);
 const submitting = ref(false);
 const pendingWrite = ref(null);
-const busy = computed(() => !fieldSelectionReady.value || loading.value || submitting.value || !!pendingWrite.value);
+const busy = computed(() => !fieldSelectionReady.value || loading.value || submitting.value);
 const collecting = ref(false);
 const stopRequested = ref(false);
 const taskFeedback = useTaskFeedback();
@@ -263,16 +263,21 @@ const fetchSuggestions = async (keyword, fields) => {
     if (Number(result?.sta) === 4001) error.code = 'INVALID_API_KEY';
     throw error;
   }
-  return Array.isArray(result.data?.items) ? result.data.items : [];
+  if (!Array.isArray(result.data?.items)) throw new Error('未能读取推荐词结果');
+  return result.data.items;
 };
 
-const execute = async keywords => {
+const suggestionSettings = () => JSON.stringify([form.value, selectedFieldKeys.value, mappingDraft.value]);
+
+const execute = async (keywords, replacing = false) => {
   if (disposed) return;
   loading.value = true;
   stopRequested.value = false;
   try {
-    if (!pendingWrite.value) {
-      executionResult.begin(keywords.length);
+    if (!pendingWrite.value || replacing) {
+      // Keep the previous batch and counters until a new query is accepted.
+      let accepted = false;
+      const startedAt = Date.now();
       const fields = [...selectedFieldKeys.value];
       const rows = [];
       const emptyKeywords = [];
@@ -287,6 +292,12 @@ const execute = async keywords => {
         try {
           const items = await fetchSuggestions(keyword, fields);
           if (disposed) return;
+          if (!accepted) {
+            accepted = true;
+            pendingWrite.value = null;
+            executionResult.begin(keywords.length, startedAt);
+            failedKeywords.forEach((input, i) => executionResult.failure(input, errors[i]));
+          }
           executionResult.success();
           if (!items.length) {
             emptyKeywords.push(keyword);
@@ -303,7 +314,7 @@ const execute = async keywords => {
           })));
         } catch (error) {
           if (disposed) return;
-          executionResult.failure(keyword, error);
+          if (accepted) executionResult.failure(keyword, error);
           failedKeywords.push(keyword);
           errors.push(error);
           if (error.code === 'INVALID_API_KEY' || [401, 403].includes(error.response?.status)) {
@@ -316,20 +327,29 @@ const execute = async keywords => {
       }
 
       collecting.value = false;
+      if (!accepted) {
+        if (replacing || (latestExecutionResult.value && authFailureReason)) {
+          taskFeedback.fail(errors[0] || '未能开始新任务');
+          return;
+        }
+        executionResult.begin(keywords.length, startedAt);
+        failedKeywords.forEach((input, i) => executionResult.failure(input, errors[i]));
+      }
       if (!rows.length) {
         executionResult.finish({ stopped: stopRequested.value, reason: authFailureReason, notes: emptyKeywords.length ? [`${emptyKeywords.length} 个关键词无结果`] : [] });
-        if (authFailureReason) throw new Error(authFailureReason);
+        latestExecutionResult.value.emptyConfirmed = emptyKeywords.length === keywords.length;
+        if (authFailureReason) return taskFeedback.fail(authFailureReason);
         if (stopRequested.value) {
           taskFeedback.finish(`任务已停止，已写入 0 条推荐词${failedKeywords.length ? `（${failedKeywords.length} 个关键词获取失败）` : ''}`, { stopped: true, failCount: failedKeywords.length });
           return;
         }
-        if (failedKeywords.length === keywords.length) throw new Error(`所有关键词均获取失败：${errors[0]?.response?.data?.msg || errors[0]?.message || '获取推荐词失败'}`);
+        if (failedKeywords.length === keywords.length) return taskFeedback.fail(`所有关键词均获取失败：${errors[0]?.response?.data?.msg || errors[0]?.message || '获取推荐词失败'}`);
         taskFeedback.finish(`未获取到推荐词${failedKeywords.length ? `（${emptyKeywords.length} 个关键词无结果，${failedKeywords.length} 个关键词获取失败），请稍后重试` : '，请更换关键词后重试'}`, { type: failedKeywords.length ? 'warning' : 'info' });
         return;
       }
 
       pendingWrite.value = {
-        rows, emptyKeywords, failedKeywords, authFailureReason, stopped: stopRequested.value, writtenCount: 0, appendState: {},
+        settings: suggestionSettings(), keywords, platform: form.value.social_type, rows, emptyKeywords, failedKeywords, authFailureReason, stopped: stopRequested.value, writtenCount: 0, appendState: {},
         targetTableId: form.value.outputType === 2 ? form.value.table_id : '',
         newTable: form.value.outputType !== 2,
         selectedFieldKeys: fields,
@@ -337,7 +357,7 @@ const execute = async keywords => {
       };
     }
     const task = pendingWrite.value;
-    latestExecutionResult.value = null;
+    const resumed = !keywords;
     const remaining = task.rows.slice(task.writtenCount);
     if (remaining.length) {
       if (task.targetTableId) {
@@ -373,6 +393,7 @@ const execute = async keywords => {
     if (task.authFailureReason) notes.push(`获取已中止：${task.authFailureReason}`);
     taskFeedback.finish(`${task.stopped ? '任务已停止，' : task.authFailureReason ? '' : '处理完成，'}已写入 ${task.writtenCount} 条${task.stopped ? '推荐词' : ''}${notes.length ? `（${notes.join('，')}）` : ''}`, { stopped: task.stopped, failCount: task.failedKeywords.length, type: task.failedKeywords.length ? 'warning' : 'success' });
     executionResult.finish({ stopped: task.stopped, writtenCount: task.writtenCount, reason: task.authFailureReason, notes });
+    if (resumed) latestExecutionResult.value.executionDurationSeconds = null;
     pendingWrite.value = null;
   } catch (error) {
     if (disposed) return;
@@ -381,7 +402,13 @@ const execute = async keywords => {
     const progress = !task ? '' : error.requiresReopen
       ? `；已写入 ${task.writtenCount}/${task.rows.length} 条。关闭或刷新插件页面会清除本次未写入的结果，重新进入后需重新执行。`
       : `；已写入 ${task.writtenCount}/${task.rows.length} 条，可继续写入本次剩余结果。请保留当前页面，关闭或刷新会清除这份进度。`;
-    executionResult.finish({ status: task ? 'paused' : 'interrupted', reason: `${message}${progress}`, ...(task ? { writtenCount: task.writtenCount } : {}) });
+    executionResult.finish({ status: task ? 'paused' : 'interrupted', reason: message, ...(task ? { writtenCount: task.writtenCount } : {}) });
+    if (task) task.uncertain = !!error.writeUncertain || !!task.appendState.pendingCount;
+    if (task) Object.assign(latestExecutionResult.value, {
+      localOnly: task.rows.length > task.writtenCount,
+      pendingCount: task.uncertain ? null : task.rows.length - task.writtenCount,
+      executionDurationSeconds: null,
+    });
     taskFeedback.fail(`${message}${progress}`, { persist: !!task, requiresReopen: !!error.requiresReopen });
   } finally {
     loading.value = false;
@@ -390,10 +417,10 @@ const execute = async keywords => {
   }
 };
 
-const submit = async () => {
+const submit = async (replacing = false) => {
   if (disposed || !fieldSelectionReady.value || loading.value || submitting.value || noticeRequiresReopen.value) return;
   if (!props.api_key) return showError('请先在首页配置 API Key');
-  if (pendingWrite.value) {
+  if (pendingWrite.value && !replacing) {
     submitting.value = true;
     try {
       taskFeedback.begin(`正在写入多维表格，已写入 ${pendingWrite.value.writtenCount}/${pendingWrite.value.rows.length} 条…`, { stopping: pendingWrite.value.stopped });
@@ -409,7 +436,6 @@ const submit = async () => {
   if (form.value.outputType === 2 && mappingLoading.value) return showError('正在读取目标表字段，请稍后重试');
   if (form.value.outputType === 2 && mappingDraft.value.some(item => !item.source_key || !item.target_field_id)) return showError('请完成字段映射，或删除未完成的映射');
   submitting.value = true;
-  executionResult.begin(keywords.length);
   taskFeedback.begin(form.value.outputType === 2 && !tableConfigsLoaded.value ? '正在读取输出表配置…'
     : form.value.outputType === 2 && tableFieldsError ? '正在读取目标表字段…'
     : `正在获取「${keywords[0]}」（1/${keywords.length}）…`);
@@ -430,21 +456,39 @@ const submit = async () => {
       if (!loaded) throw tableFieldsError || new Error('读取目标表字段失败，请稍后重试');
     }
     if (form.value.outputType === 2 && mappingDraft.value.some(item => !item.source_key || !item.target_field_id)) throw new Error('请完成字段映射，或删除未完成的映射');
-    return await execute(keywords);
+    if (replacing) {
+      const previous = pendingWrite.value;
+      if (!previous) return;
+      if (form.value.outputType === 2) {
+        const valid = await validateTableFields(form.value.table_id, [...selectedFieldKeys.value], {
+          fieldMappings: mappingDraft.value, throwOnError: true, assertActive,
+        });
+        if (disposed) return;
+        if (!valid) throw new Error('目标表字段校验失败，请检查表格字段类型');
+      }
+      const remaining = previous.rows.length - previous.writtenCount;
+      const uncertain = previous.appendState.pendingCount || previous.uncertain;
+      const overlap = uncertain && form.value.outputType === 2 && previous.targetTableId === form.value.table_id
+        && previous.platform === form.value.social_type && keywords.some(word => previous.keywords.includes(word));
+      const loss = uncertain
+        ? '上次写入结果尚未确认，开始后将无法继续写入剩余数据。' + (overlap ? '向原表追加相同关键词的结果可能产生重复数据。' : '')
+        : `剩余 ${remaining} 条推荐词将不再写入。`;
+      taskFeedback.hide();
+      try {
+        await ElMessageBox.confirm(loss + '已写入的数据会保留。', '确定开始新任务？', {
+          confirmButtonText: '开始新任务', cancelButtonText: '取消',
+        });
+      } catch { return; }
+      if (disposed || pendingWrite.value !== previous) return;
+    }
+    return await execute(keywords, replacing);
   } catch (error) {
-    if (!disposed) { executionResult.fail(error); taskFeedback.fail(error); }
+    if (!disposed) taskFeedback.fail(error);
   } finally {
     submitting.value = false;
   }
 };
 
-const endWrite = () => {
-  if (disposed || loading.value || submitting.value) return;
-  if (pendingWrite.value) executionResult.finish({ stopped: true, writtenCount: pendingWrite.value.writtenCount, reason: '已结束本次写入，未写入的结果不会继续处理。' });
-  pendingWrite.value = null;
-  taskFeedback.hide();
-  taskFeedback.clearNotice();
-};
 const requestStop = () => {
   if (disposed || !collecting.value || stopRequested.value) return;
   stopRequested.value = true;
@@ -559,11 +603,12 @@ onMounted(async () => {
           </div>
         </section>
       </el-form>
-      <p v-if="taskNotice" class="sub-hint" role="status">{{ taskNotice }}</p>
+      <p v-if="taskNotice && !pendingWrite" class="sub-hint" role="status">{{ taskNotice }}</p>
+      <p v-if="pendingWrite && !busy && pendingWrite.settings !== suggestionSettings()" class="sub-hint">继续写入将沿用上次的设置</p>
       <el-button class="commit-btn" :class="{ 'is-running': taskActionState === 'running' || taskActionState === 'stopping' }" :loading="!fieldSelectionReady || taskActionState === 'submitting' || taskActionState === 'stopping'" :disabled="!fieldSelectionReady || taskActionState === 'submitting' || taskActionState === 'stopping' || noticeRequiresReopen" @click="handleTaskAction">{{ !fieldSelectionReady ? '准备中…' : taskActionState === 'stopping' ? '正在停止…' : taskActionState === 'running' ? '停止任务' : loading ? '执行中…' : submitting ? '准备中…' : noticeRequiresReopen ? '请重新进入插件' : pendingWrite ? '继续写入' : '立即执行' }}</el-button>
-      <el-button v-if="pendingWrite && !loading && !submitting" class="end-write-btn" @click="endWrite">结束本次写入</el-button>
+      <el-button v-if="pendingWrite && !busy && !noticeRequiresReopen" class="end-write-btn" @click="submit(true)">开始新任务</el-button>
     </div>
-    <TaskExecutionResult :result="latestExecutionResult" />
+    <TaskResultCard :result="latestExecutionResult" kind="suggestions" @present="taskFeedback.present" />
     <TaskFeedback :visible="toastVisible" :text="toastText" :kind="toastType" />
   </div>
 </template>

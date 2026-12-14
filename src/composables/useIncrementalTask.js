@@ -17,6 +17,10 @@ const partKeys = ({ prefix, count }) => Array.from({ length: count }, (_, index)
 const pendingClears = new Map();
 const pendingMutations = new Map();
 const submissions = new Map();
+// Sandboxed hosts may deny sessionStorage. Retain outstanding receipts for this page.
+const localReceipts = new Map();
+// 仅在用户确认且无法读取旧指针时使用。不同 Base、不同功能和其他窗口的进度互不覆盖。
+const pageCheckpoints = new Map();
 
 const unwrapApiData = (responseData) => {
   if (responseData?.sta !== undefined) {
@@ -34,10 +38,14 @@ const isSameTask = (saved, expected, allowUnboundTarget = false) => saved?.taskI
   && (saved.targetTableId === expected.targetTableId || (allowUnboundTarget && !saved.targetTableId))
   && (saved.retryGeneration ?? 0) === (expected.retryGeneration ?? 0);
 
+const sameProgress = (saved, task) => isSameTask(saved, task)
+  && saved.cursor === task.cursor && saved.writtenCount === task.writtenCount;
+const hasPendingWrite = task => task.pendingWrite || task.appendState?.pendingCount;
+
 export const useIncrementalTask = ({
   storageKey, getStatus, getResults, writeBatch,
   operationTimeoutMs = 0, stallTimeoutMinutes = 10, shouldRetryStalledStatusRead,
-  onProgress, onWriting, onFinish, onError, isTerminal, requestStop,
+  onProgress, onWriting, onFinish, onError, isTerminal, requestStop, lookupSubmission, resubmit,
 }) => {
   const stallTimeoutMs = stallTimeoutMinutes * 60 * 1000;
   const hasFinished = isTerminal || (status => [1, 2].includes(Number(status.status)));
@@ -46,14 +54,42 @@ export const useIncrementalTask = ({
   let inFlightTask = null;
   let lifecycleVersion = 0;
   let finishingTask = null;
+  let checkingOtherFinish = false;
+  let pausedTask = null;
   const storedParts = new Map();
   let initialSource;
+  let pageStore;
+  let unavailableBase;
+  const progressBridge = () => pageStore || bitable.bridge;
+  const usePageStore = slot => {
+    if (pageStore) return;
+    storedParts.clear();
+    initialSource = undefined;
+    const values = new Map();
+    pageStore = pageCheckpoints.get(slot.key) || {
+      key: slot.key,
+      getData: async key => JSON.parse(values.get(key) ?? 'null'),
+      setData: async (key, value) => {
+        if (value === true || Object.keys(value).length) values.set(key, JSON.stringify(value));
+        else values.delete(key);
+      },
+    };
+    pageCheckpoints.set(slot.key, pageStore);
+  };
+
+  const releasePageStore = () => {
+    if (!pageStore) return;
+    if (pageCheckpoints.get(pageStore.key) === pageStore) pageCheckpoints.delete(pageStore.key);
+    pageStore = null;
+    storedParts.clear();
+    initialSource = undefined;
+  };
 
   const setProgressData = async (key, value) => {
-    if (await bitable.bridge.setData(key, value) === false) throw new Error('飞书未保存任务进度');
+    if (await progressBridge().setData(key, value) === false) throw new Error('飞书未保存任务进度');
   };
   const forgetParts = parts => Promise.allSettled(parts.flatMap(partKeys)
-    .map(async key => bitable.bridge.setData(key, {})));
+    .map(async key => progressBridge().setData(key, {})));
   const isInitialPart = part => part.prefix.startsWith(`${storageKey}:part:`);
   const writeCheckpoint = async (key, snapshot, canPublish, canStage = () => true) => {
     let value = snapshot;
@@ -63,7 +99,7 @@ export const useIncrementalTask = ({
     let published = false;
     try {
       if (checkpointBytes(value) > CHECKPOINT_MAX_BYTES) {
-        if (!previous) previous = (await bitable.bridge.getData(key))?.checkpointParts;
+        if (!previous) previous = (await progressBridge().getData(key))?.checkpointParts;
         value = { ...snapshot, checkpointParts: references };
         for (const [group, field] of CHECKPOINT_FIELDS) {
           if (checkpointBytes(value) <= CHECKPOINT_MAX_BYTES) break;
@@ -118,7 +154,7 @@ export const useIncrementalTask = ({
     for (const [group, field] of CHECKPOINT_FIELDS) {
       const part = value.checkpointParts[group];
       if (!part) continue;
-      const chunks = await Promise.all(partKeys(part).map(key => bitable.bridge.getData(key)));
+      const chunks = await Promise.all(partKeys(part).map(key => progressBridge().getData(key)));
       if (chunks.some(chunk => typeof chunk?.data !== 'string')) throw new Error('恢复进度不完整，请重试');
       const serialized = chunks.map(chunk => chunk.data).join('');
       snapshot[group] = { ...value[group], [field]: JSON.parse(serialized) };
@@ -244,7 +280,7 @@ export const useIncrementalTask = ({
             // 另一窗口已发出的旧进度保存可能更晚生效，完成状态必须独立保存。
             await setProgressData(taskFinishedKey(task), { finished: true });
             await writeCheckpoint(taskProgressKey(task), { finished: true });
-            void releaseTaskParts(task);
+            if (!pageStore) void releaseTaskParts(task);
           }
         } finally {
           pendingClears.delete(storageKey);
@@ -257,6 +293,7 @@ export const useIncrementalTask = ({
   };
   const stop = () => {
     lifecycleVersion++;
+    checkingOtherFinish = false;
     if (timer) clearTimeout(timer);
     timer = null;
     activeTask = null;
@@ -269,9 +306,9 @@ export const useIncrementalTask = ({
   const checkTargetExists = task => bounded(async () => bitable.base.isTableExist(task.targetTableId), '核对原输出表', { readOnly: true });
   const taskProgressKey = task => `${storageKey}:progress:${[task.baseId || '', task.taskId, task.retryGeneration ?? 0].map(encodeURIComponent).join(':')}`;
   const taskFinishedKey = task => `${taskProgressKey(task)}:finished`;
-  const wasFinished = async task => (await bounded(() => bitable.bridge.getData(taskFinishedKey(task)), '读取任务完成状态', { readOnly: true }))?.finished === true;
+  const wasFinished = async task => (await bounded(() => progressBridge().getData(taskFinishedKey(task)), '读取任务完成状态', { readOnly: true }))?.finished === true;
   const readProgress = async key => {
-    const value = await bounded(() => bitable.bridge.getData(key), '读取恢复进度', { readOnly: true });
+    const value = await bounded(() => progressBridge().getData(key), '读取恢复进度', { readOnly: true });
     if (value?.checkpointParts) storedParts.set(key, value.checkpointParts);
     else storedParts.delete(key);
     return value;
@@ -283,7 +320,7 @@ export const useIncrementalTask = ({
     if (currentParts) void forgetParts(Object.values(currentParts).filter(part => !isInitialPart(part)));
     const initialParts = storedParts.get(storageKey);
     if (!initialParts) return;
-    const initial = await Promise.resolve().then(() => bitable.bridge.getData(storageKey)).catch(() => null);
+    const initial = await Promise.resolve().then(() => progressBridge().getData(storageKey)).catch(() => null);
     if (initial?.checkpointParts && taskProgressKey(initial) === taskProgressKey(task)) {
       void forgetParts(Object.values(initial.checkpointParts));
       if (storedParts.get(storageKey) === initialParts) {
@@ -293,7 +330,14 @@ export const useIncrementalTask = ({
     if (initialSource?.taskKey === key) initialSource = undefined;
   };
   const readSavedTask = async (isCurrent, onFinished) => {
-    const initial = await readProgress(storageKey);
+    let initial;
+    try {
+      initial = await readProgress(storageKey);
+    } catch (error) {
+      // 标记根指针不可读，不能把进度变化、在途写入或校验失败当作存储故障。
+      if (error?.requiresReopen || error?.code === 'INVALID_API_KEY') throw error;
+      throw Object.assign(new Error(error?.message || '读取任务进度失败', { cause: error }), { pointerUnreadable: true, stopPolling: true });
+    }
     if (!isCurrent() || !initial?.taskId) return initial;
     const key = taskProgressKey(initial);
     const progress = await readProgress(key);
@@ -306,7 +350,7 @@ export const useIncrementalTask = ({
   };
   const endedTaskKey = task => `${storageKey}:ended:${[task.baseId, task.targetTableId, task.taskId, task.retryGeneration ?? 0].map(encodeURIComponent).join(':')}`;
   const wasEnded = async task => !!(task.baseId && task.targetTableId
-    && await bounded(() => bitable.bridge.getData(endedTaskKey(task)), '读取任务结束状态', { readOnly: true }) === true);
+    && await bounded(() => progressBridge().getData(endedTaskKey(task)), '读取任务结束状态', { readOnly: true }) === true);
   const canPublishSubmission = async task => {
     if (await wasEnded(task) || await wasFinished(task)) return false;
     let finished;
@@ -343,6 +387,7 @@ export const useIncrementalTask = ({
     }
   };
   const reportPaused = (error, task) => {
+    pausedTask = task;
     addPausedEndAction(error, task);
     return onError?.(error, task);
   };
@@ -440,10 +485,19 @@ export const useIncrementalTask = ({
     if (activeTask !== task) return;
     finishingTask = null;
     stop();
+    releasePageStore();
     await onFinish?.(task.latestStatus, task);
   };
 
-  const poll = async (task, retryingStatusRead = false) => {
+  // A tab can resume a checkpoint while another is flushing an SDK batch.
+  // Serialize publication and writes per Base and feature when Web Locks are available.
+  const withWriter = (baseId, run) => {
+    const locks = globalThis.navigator?.locks;
+    return baseId && locks ? locks.request(storageKey + ':writer:' + baseId, run) : run();
+  };
+  const poll = (task, retryingStatusRead = false) => withWriter(
+    task.submission && task.baseId, () => pollOwned(task, retryingStatusRead));
+  const pollOwned = async (task, retryingStatusRead) => {
     if (activeTask !== task || inFlightTask === task) return;
     inFlightTask = task;
     let readingStatus = false;
@@ -452,10 +506,50 @@ export const useIncrementalTask = ({
         await finishTask(task);
         return;
       }
+      if (task.submission) {
+        let finished;
+        const saved = await readSavedTask(() => activeTask === task, value => { finished = value; });
+        if (activeTask !== task) return;
+        if (finished && taskProgressKey(finished) === taskProgressKey(task)) {
+          stop();
+          pausedTask = null;
+          await onError?.(Object.assign(new Error('任务已在其他窗口结束'), { completedElsewhere: true }));
+          return;
+        }
+        if (!sameProgress(saved, task)) {
+          // 写入方在下一轮确认末页后才保存完成标记。等它释放锁，再只读复核一次。
+          if (!checkingOtherFinish && saved?.taskId && taskProgressKey(saved) === taskProgressKey(task)
+            && saved.latestStatus && hasFinished(saved.latestStatus) && saved.writtenCount > task.writtenCount) {
+            checkingOtherFinish = true;
+            schedule(task, ACTIVE_INTERVAL);
+            return;
+          }
+          throw Object.assign(new Error('任务进度已变化，请重新查询'), { stopPolling: true, taskEnded: true });
+        }
+      }
       readingStatus = true;
       const status = unwrapApiData(await bounded(() => getStatus(task), '读取任务进度', { readOnly: true }));
       readingStatus = false;
       if (activeTask !== task) return;
+      const changedGeneration = status.retry_generation != null && status.retry_generation !== (task.retryGeneration ?? 0);
+      if (status.superseded && task.submission && !changedGeneration && (!status.task_id || status.task_id === task.taskId)) {
+        // 已持有写锁。查询期间其他窗口仍可能更新进度，只标记本轮旧任务，不改共享指针。
+        const saved = await readSavedTask(() => activeTask === task);
+        if (activeTask !== task) return;
+        assertNoPendingMutation();
+        if (sameProgress(saved, task) && !hasPendingWrite(saved) && !hasPendingWrite(task)) {
+          await bounded(() => trackMutation(() => setProgressData(taskFinishedKey(task), { finished: true })), '保存任务结束状态');
+          if (activeTask !== task) return;
+          stop();
+          pausedTask = null;
+          releasePageStore();
+          await onError?.(Object.assign(new Error('任务已在其他窗口结束'), { completedElsewhere: true, taskEnded: true }));
+          return;
+        }
+      }
+      if (status.superseded || (changedGeneration && task.submission)) {
+        throw Object.assign(new Error('任务进度已变化，请重新查询'), { stopPolling: true, taskEnded: true });
+      }
       if (Number(task.latestStatus?.status) !== 3 || Number(status.status) !== 3) delete task.resultCount;
       task.latestStatus = status;
       const processed = Number(status.processed) || 0;
@@ -564,7 +658,20 @@ export const useIncrementalTask = ({
   const saveSubmission = async entry => {
     entry.saving = true;
     try {
-      return await saveForResume(entry.task);
+      if (entry.previous) {
+        const previous = entry.previous;
+        if (!await wasFinished(previous)) {
+          await checkReplacement(previous, lifecycleVersion);
+          // Commit only after receiving a new task ID. Never clear the shared pointer.
+          await bounded(() => trackMutation(() => setProgressData(taskFinishedKey(previous), { finished: true })), '保存任务结束状态');
+        }
+        entry.previous = null;
+        pausedTask = null;
+        if (isSameTask(finishingTask, previous)) finishingTask = null;
+      }
+      const saved = await saveForResume(entry.task);
+      if (saved !== false) entry.release?.();
+      return saved;
     } catch (error) {
       error.taskCreated = true;
       addPausedEndAction(error, entry.task, entry);
@@ -573,17 +680,306 @@ export const useIncrementalTask = ({
       entry.saving = false;
     }
   };
-  const submit = async (createTask, onRestore) => {
+  // The pointer shared by windows cannot establish ownership on its own.
+  // Only a checkpoint actually opened in this instance may be superseded.
+  const checkReplacement = async (previous, version) => {
+    const selection = await bounded(() => bitable.base.getSelection(), '读取当前表格', { readOnly: true });
+    const saved = await readSavedTask(() => version === lifecycleVersion);
+    assertNoPendingMutation();
+    if (version !== lifecycleVersion || activeTask || inFlightTask) throw new Error('任务状态已变化，请重新查询');
+    if (!saved?.taskId && !previous) return;
+    if (!previous?.taskId || !previous.baseId || selection.baseId !== previous.baseId ||
+        !sameProgress(saved, previous)) {
+      throw new Error('任务进度已变化，请重新查询');
+    }
+    if (hasPendingWrite(saved) || hasPendingWrite(previous)) {
+      throw new Error('上次写入结果尚未确认，请先恢复任务核对写入进度');
+    }
+  };
+
+  const prepareReplacement = async (previous, version) => {
+    await checkReplacement(previous, version);
+    if (!previous) return;
+    // Never use a cached terminal status to authorize a switch.
+    const query = async () => unwrapApiData(await bounded(
+      () => getStatus({ ...previous, latestStatus: undefined }), '读取任务进度', { readOnly: true }));
+    let status = await query();
+    await checkReplacement(previous, version);
+    if (status.task_id && status.task_id !== previous.taskId) throw new Error('任务进度已变化，请重新查询');
+    if (status.retry_generation != null && status.retry_generation !== (previous.retryGeneration ?? 0)) {
+      throw new Error('任务进度已变化，请重新查询');
+    }
+    if (status.status === 0 && !status.cancel_requested && status.status_text !== 'cancel_requested') {
+      status = unwrapApiData(await bounded(() => requestStop(previous), '停止任务', { readOnly: true }));
+    }
+    if (!hasFinished(status) && version === lifecycleVersion) status = await query();
+    if (!hasFinished(status)) throw new Error('暂时无法确认任务状态');
+    await checkReplacement(previous, version);
+  };
+
+  // Submission receipts belong to this tab. Never look up the account's latest task.
+  const receiptStorage = () => {
+    try { return globalThis.sessionStorage; } catch { return null; }
+  };
+  const receiptSlot = async () => {
+    const { baseId } = await bounded(() => bitable.base.getSelection(), '读取当前表格', { readOnly: true });
+    if (!baseId) throw new Error('暂时无法读取当前多维表格');
+    const key = storageKey + ':submission:' + baseId;
+    const storage = receiptStorage();
+    return {
+      key, baseId,
+      read: () => JSON.parse((storage ? storage.getItem(key) : localReceipts.get(key)) || 'null'),
+      write: value => {
+        if (storage) return value ? storage.setItem(key, JSON.stringify(value)) : storage.removeItem(key);
+        if (value) localReceipts.set(key, JSON.stringify(value));
+        else localReceipts.delete(key);
+      },
+    };
+  };
+  const invalidKeyMessage = 'API Key 已失效，请重新设置';
+  const unknownStart = (message = '任务启动异常，请重试') => Object.assign(new Error(message), { startUnknown: true });
+  // 旧接口把入队异常与表单校验都标为 -1。仅入队异常保留启动回执。
+  const queueIssue = error => error.apiStatus === -1 &&
+    ['任务提交失败', '续跑任务提交失败，请重试', '续跑任务正在排队，请稍后重试'].includes(error.message);
+  const readReceipt = async ({ identity, snapshot, input }) => {
+    const params = input?.retry_task_id
+      ? { task_id: input.retry_task_id, retry_generation: input.retry_generation, retry_request_id: input.retry_request_id }
+      : identity;
+    try {
+      return unwrapApiData(await bounded(() => lookupSubmission(params, snapshot), '查询任务状态', { readOnly: true }));
+    } catch (error) {
+      throw unknownStart(error.code === 'INVALID_API_KEY' ? invalidKeyMessage : undefined);
+    }
+  };
+  const stageRequest = async (entry, snapshot, replace, version, slot, input) => {
+    const pending = slot.read();
+    if (pending && !replace) throw unknownStart();
+    if (version !== lifecycleVersion) throw new Error('页面已关闭');
+    const previous = entry.previous;
+    // 失败项重试沿用原任务。接替时关联其真实提交与轮次，不能关联本地查询编号。
+    const retry = pending?.input?.retry_task_id;
+    const prior = retry ? pending.snapshot.submission : pending?.identity || previous?.submission;
+    if (retry && !prior) {
+      // 旧任务没有创建标识，无法通过新任务的后台接替协议终止它。
+      const { submission_state: state } = await readReceipt(pending);
+      if (version !== lifecycleVersion || slot.read()?.identity.submission_id !== pending.identity.submission_id) throw unknownStart();
+      if (state !== 'not_started') throw new Error('请先重试以恢复原任务');
+    }
+    const token = () => globalThis.crypto.randomUUID().replaceAll('-', '');
+    const identity = {
+      submission_id: token(), submission_client: prior?.submission_client || token(),
+      submission_base: slot.baseId,
+    };
+    const params = { ...identity };
+    const ancestors = prior ? [prior.submission_id, ...(pending?.ancestors || [])] : [];
+    // 后台允许一个原始提交和至多 32 个未决中间提交，超限时保留现有回执。
+    if (ancestors.length > 33) throw unknownStart();
+    if (prior) {
+      params.replaces_submission_id = ancestors.at(-1);
+      if (ancestors.length > 1) params.replaces_pending_ids = ancestors.slice(0, -1);
+      if (retry || pending?.params?.replaces_task_id) {
+        params.replaces_task_id = retry || pending.params.replaces_task_id;
+        params.replaces_generation = retry ? pending.input.retry_generation : pending.params.replaces_generation;
+        const retryId = retry ? pending.input.retry_request_id : pending.params.replaces_retry_request_id;
+        if (retryId) params.replaces_retry_request_id = retryId;
+      } else if (previous?.submission?.submission_id === params.replaces_submission_id) {
+        params.replaces_task_id = previous.taskId;
+        params.replaces_generation = previous.retryGeneration || 0;
+      }
+    }
+    // 仅在本标签页保留未确认请求的业务参数，鉴权始终由页面提供。
+    const receipt = { identity, snapshot, ancestors, input, params, pageOnly: !!pageStore, previous: previous && {
+      taskId: previous.taskId, baseId: previous.baseId, targetTableId: previous.targetTableId,
+      cursor: previous.cursor, writtenCount: previous.writtenCount, retryGeneration: previous.retryGeneration,
+      submission: previous.submission,
+    } };
+    // 仅用于重进后比较表单，不随任务写入飞书进度或发给后台。
+    if (entry.settings != null) receipt.settings = entry.settings;
+    // A rejected switch must not discard a still-unconfirmed start.
+    if (pending) {
+      pending.restoreOnly = true;
+      receipt.fallback = pending;
+    }
+    slot.write(receipt);
+    entry.receipt = receipt;
+    entry.release = (rollback = false) => {
+      if (slot.read()?.identity.submission_id === identity.submission_id) slot.write(rollback ? pending : null);
+    };
+    return params;
+  };
+  // 复制标签页会复制失败回执。同一笔拒绝在各窗口必须对应同一个下一轮编号。
+  const retrySubmissionId = async id => {
+    const hash = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(id));
+    return Array.from(new Uint8Array(hash, 0, 16), byte => byte.toString(16).padStart(2, '0')).join('');
+  };
+  const resend = async (slot, receipt, isCurrent) => {
+    const { input, snapshot, previous } = receipt;
+    const saved = await readSavedTask(isCurrent);
+    const conflict = previous ? !sameProgress(saved, previous) || hasPendingWrite(saved) : saved?.taskId && !await wasEnded(saved);
+    const nextId = input.retry_task_id ? null : await retrySubmissionId(receipt.identity.submission_id);
+    const { baseId } = await bounded(() => bitable.base.getSelection(), '读取当前表格', { readOnly: true });
+    assertNoPendingMutation();
+    const before = slot.read();
+    if (!isCurrent() || before?.identity.submission_id !== receipt.identity.submission_id) throw unknownStart();
+    if (slot.baseId !== baseId || conflict) {
+      throw new Error('任务进度已变化，请重新查询');
+    }
+    if (!input.retry_task_id) {
+      // 明确被拒的创建编号不可复用。发送前记录下一笔，响应丢失时只查询新编号。
+      if (input.url) receipt.params.retry_of_submission_id = receipt.identity.submission_id;
+      receipt.identity.submission_id = receipt.params.submission_id = nextId;
+      slot.write(receipt);
+    }
+    try {
+      const task = await resubmit(input.retry_task_id ? input : { ...receipt.params, ...input }, snapshot);
+      if (!task.taskId) throw unknownStart();
+      return { submission_state: 'accepted', task_id: task.taskId };
+    } catch (error) {
+      if (error.code === 'INVALID_API_KEY') {
+        // 鉴权失败未登记新编号，修正密钥后仍须从原回执核对。
+        if (slot.read()?.identity.submission_id === receipt.identity.submission_id) slot.write(before);
+        throw unknownStart(invalidKeyMessage);
+      }
+      if (error.retryAfterRecharge) throw unknownStart(error.message);
+      if (queueIssue(error) || (error.apiStatus !== -1 && !error.inputFailureResult)) throw unknownStart();
+      return { submission_state: 'rejected', reason: error.message };
+    }
+  };
+  const recoverSubmission = async (isCurrent, retryStart) => {
+    // A normal resume must inspect the saved pointer before any host selection changes.
+    if (!receiptStorage()?.length && !localReceipts.size && !pageCheckpoints.size) return;
+    const slot = await receiptSlot();
+    const receipt = slot.read();
+    if (pageCheckpoints.has(slot.key) || receipt?.pageOnly) usePageStore(slot);
+    if (!receipt) return;
+    try {
+      await resolveReceipt(slot, receipt, isCurrent, retryStart);
+    } catch (error) {
+      if (error.startUnknown) {
+        error.restoreOnly = receipt.restoreOnly;
+        if (receipt.restoreOnly && error.message !== invalidKeyMessage) error.message = '暂时无法读取任务进度';
+        error.startSnapshot = receipt.snapshot;
+        error.startSettings = receipt.settings;
+      }
+      throw error;
+    }
+  };
+  const resolveReceipt = async (slot, receipt, isCurrent, retryStart) => {
+    let result;
+    // 仅最近的提交可重发。旧回执可以用于恢复，但不能覆盖当前重试对象。
+    let latest = receipt;
+    const canResubmit = latest.input && resubmit && !latest.restoreOnly;
+    const stillCurrent = () => isCurrent() && slot.read()?.identity.submission_id === latest.identity.submission_id;
+    while (true) {
+      if (receipt.previous) pausedTask = receipt.previous;
+      result = await readReceipt(receipt);
+      if (!stillCurrent()) return;
+      const notStarted = receipt.input?.retry_task_id
+        ? result.submission_state === 'not_started' : result.submission_state === 'rejected';
+      if (notStarted && canResubmit && retryStart) {
+        result = await withWriter(slot.baseId, () => resend(slot, receipt, isCurrent));
+        if (!stillCurrent()) return;
+        if (result.submission_state === 'rejected' && receipt.fallback) throw unknownStart(result.reason);
+        break;
+      }
+      if (receipt === latest && canResubmit && notStarted && result.retry_after_recharge === true) throw unknownStart(result.reason);
+      if (result.submission_state !== 'rejected' || !receipt.fallback) {
+        if (notStarted && canResubmit) throw unknownStart();
+        break;
+      }
+      retryStart = false;
+      receipt = receipt.fallback;
+      // 旧版只读回执继续沿用已查询的位置。
+      if (!latest.input) {
+        latest = receipt;
+        slot.write(receipt);
+      }
+    }
+    const { identity, previous, snapshot } = receipt;
+    if (['rejected', 'superseded', 'not_started'].includes(result.submission_state)) {
+      slot.write(null);
+      if (receipt.pageOnly && !previous) releasePageStore();
+      pausedTask = previous || null;
+      throw Object.assign(new Error(result.reason || '任务进度已变化，请重新查询'), { startRejected: true, previous: !!previous });
+    }
+    if (result.submission_state === 'unknown') throw unknownStart('暂未查到任务，请稍后重试或开始新任务。');
+    if (result.submission_state !== 'accepted' || !result.task_id) throw unknownStart();
+    if (receipt.input?.retry_task_id && result.task_id !== receipt.input.retry_task_id) throw unknownStart();
+    const task = { ...snapshot, baseId: slot.baseId, taskId: result.task_id };
+    if (!receipt.input?.retry_task_id) task.submission = identity;
+    const saved = await readSavedTask(isCurrent);
+    if (!isCurrent()) return;
+    if (!isSameTask(saved, task) && !await wasFinished(task)) {
+      if (await withWriter(task.baseId, () => saveSubmission({ task, previous })) === false) throw unknownStart();
+    }
+    if (stillCurrent()) slot.write(null);
+  };
+  const submit = async (createTask, onRestore, replace = false, snapshot, input, settings) => {
     const version = lifecycleVersion;
-    const entry = { task: null, promise: null };
+    const entry = { task: null, promise: null, settings };
     try {
       assertNoPendingMutation();
       if (submissions.has(storageKey)) throw new Error('上次提交尚未处理，请先恢复任务');
-      entry.promise = (async () => {
-        entry.task = await createTask();
-        if (!entry.task?.taskId) throw new Error('创建任务未返回任务 ID');
+      const publish = async slot => {
+        if (slot && version !== lifecycleVersion) throw new Error('页面已关闭');
+        if (pageStore && pageStore.key !== slot?.key) throw new Error('请回到原多维表格后恢复任务');
+        if (slot && snapshot.baseId && snapshot.baseId !== slot.baseId) throw new Error('请回到原多维表格后继续');
+        if (slot && !replace) {
+          let saved;
+          try {
+            saved = await readSavedTask(() => version === lifecycleVersion);
+          } catch (error) {
+            if (error.pointerUnreadable && version === lifecycleVersion) unavailableBase = slot.baseId;
+            throw error;
+          }
+          if (saved?.taskId && saved.baseId === slot.baseId && !await wasEnded(saved)) {
+            throw Object.assign(new Error('任务进度已变化，请点击「恢复任务」继续。'), { taskCreated: true });
+          }
+        }
+        if (replace) {
+          entry.previous = pausedTask;
+          if (snapshot && lookupSubmission && entry.previous?.submission) await checkReplacement(entry.previous, version);
+          else {
+            try {
+              await prepareReplacement(entry.previous, version);
+            } catch (error) {
+              if (!slot || !error.pointerUnreadable || unavailableBase !== slot.baseId ||
+                  entry.previous || slot.read() || version !== lifecycleVersion || activeTask || inFlightTask) throw error;
+              assertNoPendingMutation();
+              usePageStore(slot);
+              entry.isolated = true;
+            }
+          }
+          if (version !== lifecycleVersion) throw new Error('页面已关闭');
+        }
+        const params = slot ? await stageRequest(entry, snapshot, replace, version, slot, input) : undefined;
+        let created;
+        try {
+          created = await createTask(params);
+          if (!created?.taskId) throw new Error('创建任务未返回任务 ID');
+        } catch (error) {
+          if (!entry.receipt) throw error;
+          if (error.retryAfterRecharge) throw unknownStart(error.message);
+          if (input && queueIssue(error)) throw unknownStart();
+          if (error.code === 'INVALID_API_KEY') error = Object.assign(new Error(invalidKeyMessage), { code: error.code });
+          if (error.apiStatus === -1 || error.inputFailureResult || error.code === 'INVALID_API_KEY') {
+            entry.release(true);
+            if (replace) error.startRejected = true;
+            throw error;
+          }
+          throw unknownStart();
+        }
+        entry.task = created;
+        if (entry.receipt) {
+          created.baseId = entry.receipt.identity.submission_base;
+          if (created.receiptAccepted) created.submission = entry.receipt.identity;
+          delete created.receiptAccepted;
+        }
         return saveSubmission(entry);
-      })();
+      };
+      entry.promise = snapshot && lookupSubmission
+        ? receiptSlot().then(slot => withWriter(slot.baseId, () => publish(slot)))
+        : publish();
       submissions.set(storageKey, entry);
       const published = await entry.promise;
       if (submissions.get(storageKey) === entry) submissions.delete(storageKey);
@@ -600,15 +996,17 @@ export const useIncrementalTask = ({
       return await resume(onRestore);
     } catch (error) {
       if (!entry.task?.taskId && submissions.get(storageKey) === entry) submissions.delete(storageKey);
+      if (entry.isolated && !entry.task?.taskId && !error.startUnknown) releasePageStore();
       if (version === lifecycleVersion) {
         stop();
         if (entry.task?.taskId && !error.endPausedTask && !submissions.has(storageKey)) addPausedEndAction(error, entry.task);
+        if (replace && !entry.task?.taskId && !error.startUnknown) throw error;
         await onError?.(error, entry.task);
       }
     }
   };
 
-  const resume = async (onRestore, expected, onEnded) => {
+  const resume = async (onRestore, expected, onEnded, onEmpty, retryStart = false) => {
     const version = lifecycleVersion;
     const isCurrent = () => version === lifecycleVersion && !activeTask;
     const reportEnded = async task => {
@@ -616,7 +1014,7 @@ export const useIncrementalTask = ({
       const selection = await bounded(() => bitable.base.getSelection(), '读取当前表格', { readOnly: true });
       if (!isCurrent() || task.baseId !== selection.baseId) return false;
       // 读取当前表格期间，其他窗口可能已保存了新任务。
-      const initial = await bounded(() => bitable.bridge.getData(storageKey), '读取恢复进度', { readOnly: true });
+      const initial = await bounded(() => progressBridge().getData(storageKey), '读取恢复进度', { readOnly: true });
       if (isCurrent() && !submissions.has(storageKey) && initial?.taskId && taskProgressKey(initial) === taskProgressKey(task)) {
         await onEnded();
       }
@@ -630,7 +1028,9 @@ export const useIncrementalTask = ({
         const pending = entry.promise;
         try { await pending; }
         catch (error) {
-          if (submissions.get(storageKey) !== entry) return false;
+          // 旧页面提交失败时会先移除等待项。没有新提交接替时，仍须核对本标签页的回执。
+          const released = entry.receipt && !entry.task && !submissions.has(storageKey);
+          if (!released && submissions.get(storageKey) !== entry) return false;
           if (entry.ending) throw new Error('正在结束原任务，请稍后重试');
           if (entry.task?.taskId) {
             if (entry.promise === pending) {
@@ -644,6 +1044,10 @@ export const useIncrementalTask = ({
       }
       if (version !== lifecycleVersion) return false;
       assertNoPendingMutation();
+      if (!expected && lookupSubmission && !entry?.task) {
+        await recoverSubmission(isCurrent, retryStart);
+        if (!isCurrent()) return false;
+      }
       if (expected && await wasEnded(expected)) return await reportEnded(expected);
       if (version !== lifecycleVersion || activeTask) return false;
       const expectedSelection = expected ? await bounded(() => bitable.base.getSelection(), '读取当前表格', { readOnly: true }) : null;
@@ -654,11 +1058,15 @@ export const useIncrementalTask = ({
       if (expected && (submissions.has(storageKey) || !isSameTask(finished || saved, expected))) {
         throw new Error('任务进度已变化，请重新进入插件');
       }
+      unavailableBase = undefined;
       const storedTask = finished || saved;
       const pendingFinish = finishingTask && (!storedTask?.taskId || taskProgressKey(storedTask) === taskProgressKey(finishingTask)) ? finishingTask : null;
       if (finished && !pendingFinish) return await reportEnded(finished);
       const taskData = pendingFinish || saved;
-      if (!taskData?.taskId) return false;
+      if (!taskData?.taskId) {
+        if (isCurrent() && !pausedTask && !expected && !submissions.has(storageKey)) onEmpty?.();
+        return false;
+      }
       if (!expected && await wasEnded(taskData)) return await reportEnded(taskData);
       if (version !== lifecycleVersion || activeTask) return false;
       const selection = expected ? expectedSelection : await bounded(() => bitable.base.getSelection(), '读取当前表格', { readOnly: true });
@@ -669,10 +1077,12 @@ export const useIncrementalTask = ({
       try {
         snapshot = await bounded(() => readCheckpoint(taskData), '读取恢复进度', { readOnly: true });
       } catch (error) {
+        pausedTask = taskData;
         addPausedEndAction(error, taskData);
         throw error;
       }
       if (!isCurrent()) return false;
+      pausedTask = null;
       const taskToResume = { ...snapshot, lastActivityAt: snapshot.lastActivityAt || Date.now(), pollInterval: snapshot.pollInterval || ACTIVE_INTERVAL };
       activeTask = taskToResume;
       finishingTask = pendingFinish ? taskToResume : null;
@@ -682,6 +1092,9 @@ export const useIncrementalTask = ({
       return true;
     } catch (error) {
       if (version !== lifecycleVersion) return false;
+      if (lookupSubmission && error.pointerUnreadable && !pausedTask && !expected && !pageStore) {
+        unavailableBase = (await receiptSlot()).baseId;
+      }
       throw error;
     }
   };
@@ -790,10 +1203,11 @@ export const useIncrementalTask = ({
     // 单独记录旧任务，结束操作不能清空其他窗口刚保存的恢复进度。
     const key = onlyMissingTarget ? endedTaskKey(current) : taskFinishedKey(current);
     const marker = onlyMissingTarget ? true : { finished: true };
-    if (await bounded(() => trackMutation(() => bitable.bridge.setData(key, marker)), '保存任务结束状态') === false) {
+    if (await bounded(() => trackMutation(() => progressBridge().setData(key, marker)), '保存任务结束状态') === false) {
       throw new Error('保存任务结束状态失败，请重试');
     }
-    void releaseTaskParts(current);
+    if (pageStore) releasePageStore();
+    else void releaseTaskParts(current);
     if (submission) submissions.delete(storageKey);
     if (isSameTask(finishingTask, current)) finishingTask = null;
     return version === lifecycleVersion;
