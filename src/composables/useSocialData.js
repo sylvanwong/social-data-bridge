@@ -146,21 +146,13 @@ const normalizeSelectCompatibleValue = (value) => {
   return String(value).trim() || null;
 };
 
-const splitTags = (value) => {
-  if (Array.isArray(value)) {
-    return value
-      .map(item => typeof item === 'string' ? item.trim() : '')
-      .filter(Boolean);
+const workTags = item => {
+  let tags = item?.tag_names;
+  if (tags === undefined) {
+    tags = typeof item?.tags === 'string' ? item.tags.split(',') : item?.tags;
   }
-
-  if (typeof value === 'string') {
-    return value
-      .split(/\s+/)
-      .map(item => item.trim())
-      .filter(Boolean);
-  }
-
-  return [];
+  if (!Array.isArray(tags)) return [];
+  return tags.map(tag => typeof tag === 'string' ? tag.trim() : '').filter(Boolean);
 };
 
 const ensureTagOptions = async (field, list, config, fieldType, assertActive) => {
@@ -170,7 +162,7 @@ const ensureTagOptions = async (field, list, config, fieldType, assertActive) =>
 
   const tagSet = new Set();
   for (const item of list) {
-    for (const tag of splitTags(item?.[config.key])) {
+    for (const tag of workTags(item)) {
       tagSet.add(tag);
     }
   }
@@ -194,9 +186,7 @@ const ensureTagOptions = async (field, list, config, fieldType, assertActive) =>
   return new Map(latestOptions.map(option => [option.name, option.id]));
 };
 
-const normalizeTagsCompatibleValue = (value, fieldType, tagOptionIdMap = null) => {
-  const tags = splitTags(value);
-
+const normalizeTagsCompatibleValue = (tags, fieldType, tagOptionIdMap = null) => {
   if (fieldType === FieldType.MultiSelect) {
     if (!tagOptionIdMap) {
       return tags.length ? tags : [];
@@ -212,7 +202,7 @@ const normalizeTagsCompatibleValue = (value, fieldType, tagOptionIdMap = null) =
     return optionValues.length ? optionValues : [];
   }
 
-  return tags.join(' ');
+  return tags.join(',');
 };
 
 const ATTACHMENT_DOWNLOAD_TIMEOUT = 30000;
@@ -442,7 +432,7 @@ const normalizeCellValue = async (table, field, value, config, fieldType, extra 
   }
 
   if (config.key === 'tags') {
-    return normalizeTagsCompatibleValue(nextValue, fieldType, extra.tagOptionIdMap);
+    return normalizeTagsCompatibleValue(workTags(item), fieldType, extra.tagOptionIdMap);
   }
 
   if (config.type === FieldType.Number && fieldType === FieldType.Text) {

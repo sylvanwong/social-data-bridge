@@ -89,7 +89,10 @@ const FIELD_CONFIG = typeof props !== 'undefined' && props.productDetail
   { key: "note_type", name: "作品类型", type: FieldType.Text, defaultSelected: true, getValue: (item) => item?.note_type ?? "" },
   { key: "title", name: "标题", type: FieldType.Text, defaultSelected: true, getValue: (item) => item?.title ?? "" },
   { key: "content", name: "正文", type: FieldType.Text, defaultSelected: true, getValue: (item) => item?.content ?? "" },
-  { key: "caption", name: "标签", legacyNames: ["标签文本"], type: FieldType.MultiSelect, defaultSelected: true, getValue: (item) => item?.caption ?? "" },
+  { key: "caption", name: "标签", legacyNames: ["标签文本"], type: FieldType.MultiSelect, defaultSelected: true, getValue: (item) => {
+    if (item?.tag_names === undefined) return item?.caption ?? "";
+    return Array.isArray(item.tag_names) ? item.tag_names : [];
+  } },
   { key: "duration", name: "视频时长", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => ["facebook", "dewu"].includes(item?.social_type) && item?.duration == null ? null : Number(item?.duration) || 0 },
   { key: "view_count", name: "播放量", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => item?.view_count == null ? null : Number(item.view_count) || 0 },
   { key: "digg_count", name: "点赞数", type: FieldType.Number, defaultSelected: true, formatter: NumberFormatter.INTEGER, getValue: (item) => ["facebook", "dewu"].includes(item?.social_type) && item?.digg_count == null ? null : Number(item?.digg_count) || 0 },
@@ -222,34 +225,9 @@ const normalizeTimeValue = (value) => {
 };
 
 const normalizeTagTextValue = (value, fieldType) => {
-  if (fieldType === FieldType.MultiSelect) {
-    // 多选字段的 createCell 需要可迭代值，空标签使用 [] 清空。
-    if (Array.isArray(value)) {
-      const tags = value
-        .map(item => typeof item === 'string' ? item.trim() : '')
-        .filter(Boolean);
-      return tags;
-    }
-
-    if (typeof value === 'string') {
-      const tags = value
-        .split(/\s+/)
-        .map(item => item.trim())
-        .filter(Boolean);
-      return tags;
-    }
-
-    return [];
-  }
-
-  if (Array.isArray(value)) {
-    return value
-      .map(item => typeof item === 'string' ? item.trim() : '')
-      .filter(Boolean)
-      .join(' ');
-  }
-
-  return value ?? '';
+  const items = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : [];
+  const tags = items.map(item => typeof item === 'string' ? item.trim() : '').filter(Boolean);
+  return fieldType === FieldType.MultiSelect ? tags : tags.join(',');
 };
 
 const normalizeFieldValue = (value, config, fieldType) => {

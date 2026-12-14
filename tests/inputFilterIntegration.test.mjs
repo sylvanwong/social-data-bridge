@@ -365,6 +365,17 @@ for (const caption of [undefined, null, '', '  \n ', [], [' ', '']]) {
   });
 }
 
+test('作品详情：标签写入文本列时使用逗号，多选列继续按选项写入', () => {
+  const normalize = pageHandler('VideoDataFetch', 'normalizeTagTextValue', { FieldType });
+  const tags = [' 旅行 ', '', null, 'City Walk'];
+  assert.equal(normalize(tags, FieldType.Text), '旅行,City Walk');
+  assert.equal(normalize('旅行  露营', FieldType.Text), '旅行  露营');
+  assert.equal(normalize('旅行, City Walk', FieldType.Text), '旅行,City Walk');
+  assert.deepEqual(normalize(tags, FieldType.MultiSelect), ['旅行', 'City Walk']);
+  assert.deepEqual(normalize('City Walk', FieldType.MultiSelect), ['City Walk']);
+  assert.deepEqual(normalize('旅行, City Walk', FieldType.MultiSelect), ['旅行', 'City Walk']);
+});
+
 for (const writeMode of ['append', 'upsert']) {
   test(`作品详情：${writeMode} 使用真实 SDK 写入空标签及非空标签`, async () => {
     const { table, writes } = await videoOutputTable();
@@ -376,11 +387,16 @@ for (const writeMode of ['append', 'upsert']) {
     bindings.createCellValue = pageHandler('VideoDataFetch', 'createCellValue', bindings);
     const configs = bindings.FIELD_CONFIG.filter(config => ['nickname', 'caption', 'social_type', 'social_id'].includes(config.key));
     const append = pageHandler('VideoDataFetch', 'appendRecordsToTable', bindings);
-    for (const caption of ['', '标签一 标签二']) {
-      await append('output', [{ nickname: '正常作者', caption, social_type: 'xhs', social_id: 'video-1' }], configs, { writeMode });
+    const sources = [{ caption: '' }, { caption: '标签一, 标签二' },
+      { caption: '旅行 City Walk', tag_names: ['旅行', 'City Walk'] }, { caption: '旧标签', tag_names: [] }, { caption: '旧标签', tag_names: null }];
+    for (const source of sources) {
+      await append('output', [{ nickname: '正常作者', ...source, social_type: 'xhs', social_id: 'video-1' }], configs, { writeMode });
     }
-    assert.equal(writes.length, 2);
-    assert.deepEqual(writes.map(record => record.fields.author), Array(2).fill([{ type: 'text', text: '正常作者' }]));
+    assert.equal(writes.length, sources.length);
+    assert.deepEqual(writes[2].fields.tags.map(tag => tag.text), ['旅行', 'City Walk']);
+    assert.deepEqual(writes[3].fields.tags, []);
+    assert.deepEqual(writes[4].fields.tags, []);
+    assert.deepEqual(writes.map(record => record.fields.author), Array(sources.length).fill([{ type: 'text', text: '正常作者' }]));
     assert.deepEqual(writes[0].fields.tags, []);
     assert.deepEqual(writes[1].fields.tags.map(tag => tag.text), ['标签一', '标签二']);
     assert.equal(writes[0].recordId, writeMode === 'upsert' ? 'existing' : undefined);
