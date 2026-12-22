@@ -62,7 +62,7 @@ const FIELD_CONFIG = typeof props !== 'undefined' && props.productDetail
   { key: "profile_url", name: "作者主页链接", type: FieldType.Url, defaultSelected: true, getValue: (item) => item?.profile_url ?? "" },
   { key: "avatar", name: "作者头像", type: FieldType.Text, defaultSelected: true, getValue: (item) => item?.avatar ?? "" },
   { key: "social_type", name: "平台", type: FieldType.Text, defaultSelected: true, getValue: (item) => item?.social_type ?? "" },
-  { key: "ip_location", name: "IP属地", type: FieldType.Text, defaultSelected: true, getValue: (item) => item?.ip_location ?? "" },
+  { key: "ip_location", name: "IP属地", type: FieldType.Text, defaultSelected: true, preserveOnEmpty: true, getValue: (item) => String(item?.ip_location ?? "").trim() },
   { key: "social_id", name: "作品ID", type: FieldType.Text, defaultSelected: true, getValue: (item) => item?.social_id ?? "" },
   { key: "note_type", name: "作品类型", type: FieldType.Text, defaultSelected: true, getValue: (item) => item?.note_type ?? "" },
   { key: "is_goods_note", name: "是否带货", hint: "仅小红书", type: FieldType.Text, defaultSelected: false, getValue: (item) =>
@@ -1125,6 +1125,7 @@ const writeDataToRecord = async (table, recordId, item, fieldNameToId, activeFie
 
     if (!Object.keys(fields).length) {
       if (typeof props !== 'undefined' && props.productDetail && activeFieldConfigs.length) return 0;
+      if (activeFieldConfigs.length && activeFieldConfigs.every(config => config.preserveOnEmpty)) return 0;
       throw new Error('没有可写入的字段');
     }
     try { await table.setRecord(recordId, { fields }); }
@@ -1138,7 +1139,7 @@ const writeDataToRecord = async (table, recordId, item, fieldNameToId, activeFie
 };
 
 const writeErrorMessageToFirstField = async (table, recordId, message, fieldNameToId, activeFieldConfigs) => {
-  if (activeFieldConfigs[0]?.key === 'is_goods_note') return;
+  if (['is_goods_note', 'ip_location'].includes(activeFieldConfigs[0]?.key)) return;
   const firstFieldName = activeFieldConfigs[0]?.name || FIELD_CONFIG[0]?.name;
   const fieldId = firstFieldName ? fieldNameToId[firstFieldName] : "";
 
