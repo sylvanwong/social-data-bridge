@@ -37,6 +37,7 @@ export const KEYWORD_SEARCH_FIELD_MAPPING = [
   { key: 'social_type', name: '平台', type: FieldType.Text, defaultSelected: true },
   { key: 'aweme_id', name: '作品ID', legacyNames: ['视频编号'], type: FieldType.Text, defaultSelected: true, required: true },
   { key: 'note_type', name: '作品类型', legacyNames: ['笔记类型'], type: FieldType.Text, defaultSelected: true },
+  { key: 'is_goods_note', name: '是否带货', hint: '仅小红书', type: FieldType.Text, defaultSelected: false },
   { key: 'title', name: '标题', legacyNames: ['视频标题'], type: FieldType.Text, defaultSelected: true },
   { key: 'content', name: '正文', valueKeys: ['content', 'desc', 'description'], type: FieldType.Text, defaultSelected: true },
   { key: 'tags', name: '标签', type: FieldType.MultiSelect, defaultSelected: true },
@@ -62,6 +63,7 @@ export const PROFILE_FIELD_MAPPING = [
   { key: 'social_type', name: '平台', type: FieldType.Text, defaultSelected: true },
   { key: 'aweme_id', name: '作品ID', legacyNames: ['视频编号'], type: FieldType.Text, defaultSelected: true, required: true },
   { key: 'note_type', name: '作品类型', legacyNames: ['笔记类型'], type: FieldType.Text, defaultSelected: true },
+  { key: 'is_goods_note', name: '是否带货', hint: '仅小红书', type: FieldType.Text, defaultSelected: false },
   { key: 'title', name: '标题', legacyNames: ['视频标题'], type: FieldType.Text, defaultSelected: true },
   { key: 'content', name: '正文', type: FieldType.Text, defaultSelected: true },
   { key: 'tags', name: '标签', type: FieldType.MultiSelect, defaultSelected: true },
@@ -425,6 +427,10 @@ const normalizeCellValue = async (table, field, value, config, fieldType, extra 
 
   if ((config.allowedTypes?.includes(FieldType.SingleSelect) || config.key === 'nickname' || config.key === 'note_type' || config.key === 'social_type') && fieldType === FieldType.SingleSelect) {
     return normalizeSelectCompatibleValue(nextValue);
+  }
+
+  if (config.key === 'is_goods_note') {
+    return nextValue === true ? '是' : nextValue === false ? '否' : '';
   }
 
   if (config.key === 'verified' && fieldType === FieldType.Text) {

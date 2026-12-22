@@ -1438,7 +1438,7 @@ watch(selectedFieldKeys, (keys) => {
                 :disabled="field.required"
                 class="field-checkbox-item"
               >
-                {{ field.name }}
+                {{ field.name }}<span v-if="field.hint" class="field-platform-hint">{{ field.hint }}</span>
               </el-checkbox>
             </el-checkbox-group>
           </div>

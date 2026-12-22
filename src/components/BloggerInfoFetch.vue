@@ -1,4 +1,5 @@
 <script setup>
+import { useScheduleTaskList } from '../composables/useScheduleTaskList.js';
 import TaskExecutionResult from './TaskExecutionResult.vue';
 import { useTaskExecutionResult } from '../composables/useTaskExecutionResult.mjs';
 import { nextTableName } from '../utils/tableNames.mjs';
@@ -8,11 +9,16 @@ import { resolveWritableField } from "../utils/tableFields.js";
 import TaskFeedback from "./TaskFeedback.vue";
 import PageStepper from "./PageStepper.vue";
 import { useTaskFeedback } from "../composables/useTaskFeedback.mjs";
-import { createTableConfigSaver, parseTableConfigList } from '@/utils/tableOutputConfig.mjs';
+import {
+  REPEAT_TYPE_OPTIONS, FREQ_NUM_OPTIONS, FREQ_UNIT_OPTIONS,
+  getDefaultScheduleForm, getEditTaskForm, getTaskSourceView, readScheduleSource, buildTaskInput, buildTaskOutput,
+  getTaskFieldKeys, getTaskSource, getScheduleError, buildScheduleTaskPayload, buildTaskTimeText,
+} from '../utils/taskSchedule.mjs';
+import { applyTableOutput, getTaskOutputDraft, saveTableDraft, createTableConfigSaver, parseTableConfigList } from '@/utils/tableOutputConfig.mjs';
 import InputFilterEditor from './InputFilterEditor.vue';
 import { cloneInputFilter, prepareInputFilter, filterRecordIds } from '@/utils/inputFilter.mjs';
 import { bitable, DateFormatter, FieldType, NumberFormatter } from "@lark-base-open/js-sdk";
-import { computed, ref, onMounted, onUnmounted, watch, nextTick } from "vue";
+import { computed, ref, toRef, onMounted, onUnmounted, watch, nextTick } from "vue";
 import { ElMessage } from "element-plus";
 import request, { buildFeishuApiPath, feishuRequest } from '@/utils/request';
 
@@ -23,7 +29,6 @@ const props = defineProps({
 });
 
 const TASK_PLUGIN_TYPE = 'blogger_info';
-const TASK_API_PATH = buildFeishuApiPath('/v1/feishu/schedule/tasks');
 const TABLE_CONFIG_API_PATH = buildFeishuApiPath('/v1/feishu/profile-fetch/table-output-config');
 const TABLE_CONFIGS_API_PATH = buildFeishuApiPath('/v1/feishu/profile-fetch/table-output-configs');
 const MANUAL_TABLE_BASE_NAME = '博主信息';
@@ -32,33 +37,6 @@ const writeModeOptions = [
   { value: 'upsert', label: '更新或新增' },
   { value: 'append', label: '始终新增' },
 ];
-
-const REPEAT_TYPE_OPTIONS = [
-  { value: 'none', label: '不重复' },
-  { value: 'hourly', label: '每小时重复' },
-  { value: 'daily', label: '每天重复' },
-  { value: 'weekly', label: '每周重复' },
-  { value: 'monthly', label: '每月重复' },
-  { value: 'yearly', label: '每年重复' },
-  { value: 'workday', label: '周一到周五重复' },
-  { value: 'custom', label: '自定义' },
-];
-
-const FREQ_UNIT_OPTIONS = [
-  { value: 'hour', label: '小时' },
-  { value: 'day', label: '天' },
-  { value: 'week', label: '周' },
-  { value: 'month', label: '月' },
-  { value: 'year', label: '年' },
-];
-
-const FREQ_NUM_OPTIONS = Array.from({ length: 30 }, (_, index) => {
-  const value = index + 1;
-  return {
-    value,
-    label: `每 ${value}`,
-  };
-});
 
 const formatVerificationStatus = (value) => {
   if (value === true) return '已认证';
@@ -97,40 +75,9 @@ const getDefaultSelectedFieldKeys = () => FIELD_CONFIG
   .filter(field => field.defaultSelected)
   .map(field => field.key);
 
-const getDefaultDeadlineDate = () => {
-  const date = new Date();
-  date.setFullYear(date.getFullYear() + 2);
-  const year = date.getFullYear();
-  const month = `${date.getMonth() + 1}`.padStart(2, '0');
-  const day = `${date.getDate()}`.padStart(2, '0');
-  return `${year}-${month}-${day}`;
-};
-
-const getTodayDate = () => {
-  const date = new Date();
-  const year = date.getFullYear();
-  const month = `${date.getMonth() + 1}`.padStart(2, '0');
-  const day = `${date.getDate()}`.padStart(2, '0');
-  return `${year}-${month}-${day}`;
-};
-
-const getCurrentTime = () => {
-  const date = new Date();
-  const hours = `${date.getHours()}`.padStart(2, '0');
-  const minutes = `${date.getMinutes()}`.padStart(2, '0');
-  return `${hours}:${minutes}`;
-};
-
 const getDefaultTaskDialogForm = () => ({
-  personalBaseToken: '',
-  enabled: true,
-  triggerDate: getTodayDate(),
-  triggerTime: getCurrentTime(),
-  repeatType: 'none',
-  freqNum: 1,
-  freqUnit: 'day',
-  deadlineType: 'date',
-  deadlineDate: getDefaultDeadlineDate(),
+  ...getDefaultScheduleForm(),
+  outputOptions: FIELD_CONFIG,
   mode: 'table',
   targetType: 'current',
   profileLinkFieldId: '',
@@ -140,16 +87,11 @@ const getDefaultTaskDialogForm = () => ({
   manualUrls: '',
   targetTableId: '',
   writeMode: 'upsert',
-  fieldMappings: [],
   selectedFieldKeys: getDefaultSelectedFieldKeys(),
   sourceTableId: '',
   sourceTableName: '',
-  sourceViewId: '',
+  sourceViewId: null,
   sourceViewName: '',
-  resolvedTargetTableId: '',
-  resolvedTargetTableName: '',
-  profileLinkFieldName: '',
-  baseId: '',
 });
 
 const formData = ref({
@@ -162,11 +104,13 @@ const formData = ref({
   manualUrls: '',
   targetTableId: '',
   writeMode: 'upsert',
-  fieldMappings: [],
   executionMode: 'immediate'
 });
 
 const fieldOptions = ref([]);
+const taskFieldOptions = ref([]);
+const activeTableId = ref('');
+let unsubscribeSelectionChange;
 const tableOptions = ref([]);
 const loading = ref(false);
 const stopRequested = ref(false);
@@ -175,7 +119,7 @@ const executionResult = useTaskExecutionResult({ inputUnit: '条', outputUnit: '
 const latestExecutionResult = executionResult.result;
 const { toastVisible, toastText, toastType, taskNotice, noticeRequiresReopen } = taskFeedback;
 const selectedFieldKeys = ref([]);
-const writeMode = ref('upsert');
+const writeMode = toRef(formData.value, 'writeMode');
 const mappingDraft = ref([]);
 const taskMappingDraft = ref([]);
 const tableFieldOptions = ref([]);
@@ -196,45 +140,28 @@ const fieldReadRequests = new WeakMap();
 const tableOutputConfigs = ref({});
 const mappingExpanded = ref(false);
 const tableConfigLoading = ref(false);
-const loadedTableConfigs = ref(new Set());
 const tableConfigSaving = ref(false);
 const tableConfigSaves = new Map();
 let tableConfigSaveSequence = 0;
 const tableConfigSaveRevisions = new Map();
 const tableConfigApplying = ref(false);
-const outputConfigReady = computed(() => !tableConfigLoading.value && !tableConfigApplying.value && !!mainOutputTableId.value && loadedTableConfigs.value.has(mainOutputTableId.value) && (formData.value.targetType !== 'existing' || mainOutputTableId.value === formData.value.targetTableId));
+const outputConfigReady = computed(() => !tableConfigLoading.value && !tableConfigApplying.value && !!mainOutputTableId.value && (formData.value.targetType !== 'existing' || mainOutputTableId.value === formData.value.targetTableId));
 const tableConfigSaveStatus = ref('');
 const fieldSelectionReady = ref(false);
 
 const taskDialogVisible = ref(false);
-const taskDialogMode = ref('create');
+const inlineSchedule = ref(null);
 const taskDialogLoading = ref(false);
 const editingTaskId = ref(null);
 const taskDialogForm = ref(getDefaultTaskDialogForm());
-const taskList = ref([]);
-const taskListLoading = ref(false);
-const pendingTaskRequests = new Set();
+const {
+  taskList, taskListLoading, loadTaskList, warnDuplicateTask, saveScheduleTask,
+  isTaskBusy, toggleTaskStatus, deleteTask,
+} = useScheduleTaskList(props, TASK_PLUGIN_TYPE);
 const taskManagerExpanded = ref(false);
 
-const syncMainFormToTaskForm = () => {
-  if (taskDialogVisible.value) return;
-  taskDialogForm.value = {
-    ...taskDialogForm.value,
-    mode: formData.value.mode,
-    targetType: formData.value.targetType,
-    profileLinkFieldId: formData.value.profileLinkFieldId,
-    inputFilter: cloneInputFilter(formData.value.inputFilter),
-    scope: formData.value.scope,
-    rowCount: formData.value.rowCount,
-    manualUrls: formData.value.manualUrls,
-    targetTableId: formData.value.targetTableId,
-    writeMode: writeMode.value,
-    fieldMappings: mappingDraft.value.map(item => ({ ...item })),
-    selectedFieldKeys: [...selectedFieldKeys.value],
-  };
-};
 
-const getActiveFieldConfigs = (keys = selectedFieldKeys.value) => FIELD_CONFIG.filter(field =>
+const getActiveFieldConfigs = (keys = selectedFieldKeys.value, options = FIELD_CONFIG) => options.filter(field =>
   keys.includes(field.key)
 );
 
@@ -289,48 +216,6 @@ const ensureOption = (optionsRef, option) => {
   }
 };
 
-const getRepeatTypeLabel = (value) => {
-  const normalizedValue = value === 'once' ? 'none' : value;
-  return REPEAT_TYPE_OPTIONS.find(item => item.value === normalizedValue)?.label || value || '-';
-};
-
-const normalizeRepeatType = (value) => {
-  return value === 'once' ? 'none' : (value || 'none');
-};
-
-const getFreqUnitLabel = (value) => {
-  return FREQ_UNIT_OPTIONS.find(item => item.value === value)?.label || value || '';
-};
-
-const formatDateValue = (value) => {
-  if (!value) return '';
-  if (typeof value === 'string') return value;
-
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return '';
-  }
-
-  const year = date.getFullYear();
-  const month = `${date.getMonth() + 1}`.padStart(2, '0');
-  const day = `${date.getDate()}`.padStart(2, '0');
-  return `${year}-${month}-${day}`;
-};
-
-const normalizeTimeValue = (value) => {
-  if (!value) return '';
-  if (typeof value === 'string') return value.slice(0, 5);
-
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return '';
-  }
-
-  const hours = `${date.getHours()}`.padStart(2, '0');
-  const minutes = `${date.getMinutes()}`.padStart(2, '0');
-  return `${hours}:${minutes}`;
-};
-
 const getTableNameById = async (tableId) => {
   if (!tableId) return '';
 
@@ -341,19 +226,6 @@ const getTableNameById = async (tableId) => {
 
   const table = await bitable.base.getTableById(tableId);
   return await table.getName();
-};
-
-const getFieldNameById = async (tableId, fieldId) => {
-  if (!tableId || !fieldId) return '';
-
-  const matched = fieldOptions.value.find(item => item.id === fieldId);
-  if (matched) {
-    return matched.name;
-  }
-
-  const table = await bitable.base.getTableById(tableId);
-  const field = await table.getFieldById(fieldId);
-  return await field.getName();
 };
 
 const loadSelectedFieldKeys = async () => {
@@ -384,28 +256,38 @@ const saveSelectedFieldKeys = async (keys) => {
 };
 
 const getFieldListByType = async ({ silent = false } = {}) => {
+  const savedSource = taskDialogVisible.value ? taskDialogForm.value : null;
+  const options = savedSource ? taskFieldOptions : fieldOptions;
+  const requestId = Symbol();
+  fieldReadRequests.set(options, requestId);
+  const isCurrent = () => fieldReadRequests.get(options) === requestId
+    && (savedSource || formData.value.mode === 'table');
   try {
-    const savedSource = taskDialogVisible.value && taskDialogMode.value === 'edit'
-      ? taskDialogForm.value : null;
     const table = savedSource?.sourceTableId
       ? await bitable.base.getTableById(savedSource.sourceTableId)
       : await bitable.base.getActiveTable();
-    const view = savedSource?.sourceViewId
-      ? await table.getViewById(savedSource.sourceViewId)
-      : await table.getActiveView();
-    // 视图字段元数据按列顺序返回，数据表字段列表不保证与视图顺序一致。
-    const fieldList = await view.getFieldMetaList();
-    const urlFieldList = fieldList.filter(item =>
-      item.type === FieldType.Url || item.type === FieldType.Text
-    );
-
-    fieldOptions.value = urlFieldList.map(field => ({
-      id: field.id,
-      name: field.name
-    }));
+    if (!isCurrent()) return;
+    const form = formData.value;
+    const switching = !savedSource && table.id !== mainOutputTableId.value;
+    const previousName = switching && options.value.find(field => field.id === form.profileLinkFieldId)?.name;
+    if (switching) {
+      form.profileLinkFieldId = '';
+      options.value = [];
+      void loadTableOutputConfig(table.id);
+    }
+    const view = await getTaskSourceView(table, savedSource?.sourceViewId);
+    const fieldList = await (view || table).getFieldMetaList();
+    if (!isCurrent()) return;
+    const links = fieldList.filter(item => item.type === FieldType.Url || item.type === FieldType.Text);
+    options.value = links.map(({ id, name }) => ({ id, name }));
+    if (switching && previousName) {
+      const matches = links.filter(field => field.name === previousName);
+      form.profileLinkFieldId = matches.length === 1 ? matches[0].id : '';
+    }
   } catch (error) {
+    if (!isCurrent()) return;
     console.error('获取字段列表失败:', error);
-    fieldOptions.value = [{ id: 'nodata', name: '获取字段列表失败' }];
+    options.value = [{ id: 'nodata', name: '获取字段列表失败' }];
     if (!silent) {
       ElMessage({ plain: true, message: '当前未在数据表页面，无法读取字段信息。请先打开目标数据表，再重试操作。', type: 'error', duration: 5000 });
     }
@@ -413,9 +295,7 @@ const getFieldListByType = async ({ silent = false } = {}) => {
 };
 
 const handleLinkFieldDropdownVisibleChange = (visible) => {
-  if (visible) {
-    getFieldListByType({ silent: true });
-  }
+  if (visible && !loading.value && !taskDialogLoading.value) getFieldListByType({ silent: true });
 };
 
 const loadTableOptions = async () => {
@@ -437,7 +317,8 @@ const loadTableOptions = async () => {
 const getTableFields = async (tableId, targetFields = tableFieldOptions, { throwOnError = false } = {}) => {
   const requestId = Symbol();
   fieldReadRequests.set(targetFields, requestId);
-  if (!tableId) { targetFields.value = []; return; }
+  targetFields.value = [];
+  if (!tableId) return;
   try {
     const table = await bitable.base.getTableById(tableId);
     const fields = await table.getFieldMetaList();
@@ -446,31 +327,9 @@ const getTableFields = async (tableId, targetFields = tableFieldOptions, { throw
     return true;
   } catch (error) {
     if (fieldReadRequests.get(targetFields) !== requestId) return;
-    targetFields.value = [];
     console.error('读取目标表字段失败:', error);
     if (throwOnError) throw error;
     return false;
-  }
-};
-
-const loadCurrentTableFields = async () => {
-  try {
-    const table = await bitable.base.getActiveTable();
-    await getTableFields(table.id);
-  } catch (error) {
-    tableFieldOptions.value = [];
-    console.error('读取当前表格字段失败:', error);
-  }
-};
-
-const loadCurrentTableOutputConfig = async () => {
-  const requestId = ++mainConfigReadId.value;
-  try {
-    const table = await bitable.base.getActiveTable();
-    if (requestId !== mainConfigReadId.value || formData.value.targetType !== 'current') return;
-    await loadTableOutputConfig(table.id);
-  } catch (error) {
-    console.error('读取当前表格映射配置失败:', error);
   }
 };
 
@@ -481,11 +340,12 @@ const loadTableOutputConfig = async (tableId, { throwOnError = false } = {}) => 
   const capturedSaveRevision = pendingSave?.saveRevision ?? tableConfigSaveSequence;
   const savedRevisions = new Map(tableConfigSaveRevisions);
   mainOutputTableId.value = '';
-  loadedTableConfigs.value.delete(tableId);
   if (!props.api_key || !tableId) return;
   tableConfigLoading.value = true;
   tableConfigApplying.value = true;
   try {
+    await getTableFields(tableId, tableFieldOptions, { throwOnError: true });
+    if (requestId !== mainConfigReadId.value) return;
     const selection = await bitable.base.getSelection();
     let list, readError;
     try {
@@ -514,9 +374,7 @@ const loadTableOutputConfig = async (tableId, { throwOnError = false } = {}) => 
     }
     const config = tableConfigSaves.get(tableId)?.config
       || (savedDuringRead ? tableOutputConfigs.value[tableId] : pendingConfig || tableOutputConfigs.value[tableId]);
-    writeMode.value = config?.write_mode || 'upsert';
-    mappingDraft.value = Array.isArray(config?.field_mappings) ? config.field_mappings.map(item => ({ ...item })) : [];
-    loadedTableConfigs.value.add(tableId);
+    mappingDraft.value = applyTableOutput(formData.value, config);
     mainOutputTableId.value = tableId;
   } catch (error) {
     if (requestId !== mainConfigReadId.value) return;
@@ -534,9 +392,9 @@ const loadTableOutputConfig = async (tableId, { throwOnError = false } = {}) => 
 const ensureMainTableOutputConfig = async (sourceTable = null) => {
   if (!['existing', 'current'].includes(formData.value.targetType)) return;
   const tableId = formData.value.targetType === 'current' ? sourceTable.id : formData.value.targetTableId;
-  if (!loadedTableConfigs.value.has(tableId) || mainOutputTableId.value !== tableId) {
+  if (mainOutputTableId.value !== tableId) {
     await loadTableOutputConfig(tableId, { throwOnError: true });
-    if (!loadedTableConfigs.value.has(tableId) || mainOutputTableId.value !== tableId) throw new Error('输出表配置尚未加载完成，请重试');
+    if (mainOutputTableId.value !== tableId) throw new Error('输出表配置尚未加载完成，请重试');
     return true;
   }
   return false;
@@ -550,19 +408,16 @@ const applyTaskTableOutputConfig = async (tableId) => {
   taskOutputTableId.value = '';
   taskOutputLoading.value = false;
   taskOutputError.value = '';
-  loadedTableConfigs.value.delete(tableId);
   if (!tableId) {
     taskDialogForm.value.writeMode = 'upsert';
     taskMappingDraft.value = [];
-    taskDialogForm.value.fieldMappings = [];
     await getTableFields('', taskTableFieldOptions);
     return;
   }
   taskOutputLoading.value = true;
   try {
-    const fieldsLoaded = await getTableFields(tableId, taskTableFieldOptions, { throwOnError: true });
+    await getTableFields(tableId, taskTableFieldOptions, { throwOnError: true });
     if (requestId !== taskConfigReadId.value) return;
-    if (fieldsLoaded === false) throw new Error('读取目标表字段失败');
     if (!props.api_key) throw new Error('请先设置 API Key');
     const selection = await bitable.base.getSelection();
     let list, readError;
@@ -583,10 +438,7 @@ const applyTaskTableOutputConfig = async (tableId) => {
     if (!savedDuringRead && readError) throw readError;
     const config = tableConfigSaves.get(tableId)?.config
       || (savedDuringRead ? tableOutputConfigs.value[tableId] : pendingConfig || list.find(item => item?.target_table_id === tableId));
-    taskDialogForm.value.writeMode = config?.write_mode || 'upsert';
-    taskMappingDraft.value = Array.isArray(config?.field_mappings) ? config.field_mappings.map(item => ({ ...item })) : [];
-    taskDialogForm.value.fieldMappings = taskMappingDraft.value.map(item => ({ ...item }));
-    loadedTableConfigs.value.add(tableId);
+    taskMappingDraft.value = applyTableOutput(taskDialogForm.value, config);
     taskOutputTableId.value = tableId;
   } catch (error) {
     if (requestId !== taskConfigReadId.value) return;
@@ -637,13 +489,14 @@ const saveTableOutputConfig = async (outputConfig = null) => {
   const targetTableId = source.targetType === 'current'
     ? source.resolvedTargetTableId || mainOutputTableId.value : source.targetTableId;
   if (!['current', 'existing'].includes(source.targetType)) return true;
-  if (outputConfig && taskDialogVisible.value && taskOutputTableId.value !== targetTableId) {
-    throw new Error('输出表配置尚未加载完成，请加载完成后再保存');
-  }
   if (!targetTableId || (!outputConfig && source.targetType === 'existing' && targetTableId !== formData.value.targetTableId)) {
     throw new Error('输出表配置尚未成功读取，请重新选择目标表后再保存');
   }
-  if (!loadedTableConfigs.value.has(targetTableId)) throw new Error('输出表配置尚未成功读取，请重试加载后再保存');
+  const inDialog = outputConfig && taskDialogVisible.value;
+  const tableId = inDialog ? taskOutputTableId : mainOutputTableId;
+  if (outputConfig && tableId.value !== targetTableId) {
+    throw new Error('输出表配置尚未加载完成，请重试加载后再保存');
+  }
   const targetFields = source.targetFieldOptions || tableFieldOptions.value;
   const fieldMappings = (source.fieldMappings || []).map(item => ({ ...item }));
   if (fieldMappings.some(item => !item.source_key || !item.target_field_id)) {
@@ -659,14 +512,18 @@ const saveTableOutputConfig = async (outputConfig = null) => {
       target_field_name: targetFields.find(field => field.id === item.target_field_id)?.name || item.target_field_name || '',
     })),
   };
-  const saving = persistTableOutputConfig(config);
-  tableConfigSaves.set(targetTableId, { saving, saveRevision: config.saveRevision, config: { write_mode: config.writeMode, field_mappings: config.fieldMappings } });
-  try { return await saving; }
-  finally { if (tableConfigSaves.get(targetTableId)?.saving === saving) tableConfigSaves.delete(targetTableId); }
+  return saveTableDraft(config, {
+    form: inDialog ? taskDialogForm.value : formData.value,
+    tableId,
+    pending: tableConfigSaves, persist: persistTableOutputConfig,
+    taskOutput: outputConfig, cached: tableOutputConfigs.value[targetTableId],
+    main: inDialog ? { form: formData.value, tableId: mainOutputTableId, mappings: mappingDraft } : null,
+  });
 };
 
 const saveMainTableOutputConfig = () => {
-  if (!loadedTableConfigs.value.has(mainOutputTableId.value) || tableConfigApplying.value || taskDialogVisible.value || !mainOutputTableId.value) return;
+  if (formData.value.executionMode === 'schedule') return;
+  if (tableConfigApplying.value || taskDialogVisible.value || !mainOutputTableId.value) return;
   if (formData.value.targetType !== 'existing' || mainOutputTableId.value !== formData.value.targetTableId) return;
   if (mappingDraft.value.some(item => !item.source_key || !item.target_field_id)) return;
   void saveTableOutputConfig().catch(error => console.error('保存输出表配置失败:', error));
@@ -1157,62 +1014,12 @@ const validateBaseForm = (config) => {
     return false;
   }
 
-  if (getActiveFieldConfigs(config.selectedFieldKeys || selectedFieldKeys.value).length === 0) {
+  if (getActiveFieldConfigs(config.selectedFieldKeys || selectedFieldKeys.value, config.outputOptions).length === 0) {
     ElMessage({ plain: true, message: '请至少选择一个需要更新的字段', type: 'warning', duration: 3000 });
     return false;
   }
 
   return true;
-};
-
-const ensureScheduleTableContext = async (config) => {
-  if (config.mode !== 'table') {
-    return true;
-  }
-
-  try {
-    if (config.sourceTableId && taskDialogMode.value === 'edit') {
-      await bitable.base.getTableById(config.sourceTableId);
-    } else {
-      await bitable.base.getActiveTable();
-    }
-    return true;
-  } catch (error) {
-    console.error('读取定时任务表格上下文失败:', error);
-    ElMessage({ plain: true,
-      message: config.sourceTableId && taskDialogMode.value === 'edit'
-        ? `无法访问任务来源表「${config.sourceTableName || config.sourceTableId}」，请检查该表是否存在及访问权限。`
-        : '请先打开目标数据表，再保存定时任务。',
-      type: 'error',
-      duration: 5000,
-    });
-    return false;
-  }
-};
-
-const getCurrentSourceContext = async (profileLinkFieldId, config = {}) => {
-  const selection = await bitable.base.getSelection();
-  const savedSource = config.sourceTableId && taskDialogMode.value === 'edit' ? config : null;
-  const activeTable = savedSource
-    ? await bitable.base.getTableById(savedSource.sourceTableId)
-    : await bitable.base.getActiveTable();
-  const activeView = savedSource?.sourceViewId
-    ? await activeTable.getViewById(savedSource.sourceViewId)
-    : await activeTable.getActiveView();
-  const sourceTableName = await activeTable.getName();
-  const sourceViewName = typeof activeView.getName === 'function'
-    ? await activeView.getName()
-    : '';
-  const profileLinkFieldName = await getFieldNameById(activeTable.id, profileLinkFieldId);
-
-  return {
-    baseId: selection.baseId || '',
-    sourceTableId: activeTable.id || selection.tableId || '',
-    sourceTableName,
-    sourceViewId: activeView.id || selection.viewId || '',
-    sourceViewName,
-    profileLinkFieldName,
-  };
 };
 
 const inputFilterEditor = ref(null);
@@ -1223,7 +1030,7 @@ const validateConfiguredInputFilter = async (config, sourceTable = null, isTaskC
   const editor = taskDialogVisible.value && taskConfig
     ? taskInputFilterEditor.value : inputFilterEditor.value;
   const savedSource = taskConfig && config.sourceTableId
-    && taskDialogMode.value === 'edit';
+    && taskDialogVisible.value;
   const table = sourceTable || (savedSource
     ? await bitable.base.getTableById(config.sourceTableId)
     : await bitable.base.getActiveTable());
@@ -1231,13 +1038,9 @@ const validateConfiguredInputFilter = async (config, sourceTable = null, isTaskC
   return prepareInputFilter(config.inputFilter, await table.getFieldMetaList(), table.id);
 };
 
-const buildTaskPayload = async (inputFilter, config = taskDialogForm.value) => {
+const buildTaskPayload = async (inputFilter, config = taskDialogForm.value, taskId) => {
 
   if (!validateBaseForm(config)) {
-    return null;
-  }
-
-  if (!(await ensureScheduleTableContext(config))) {
     return null;
   }
 
@@ -1246,18 +1049,9 @@ const buildTaskPayload = async (inputFilter, config = taskDialogForm.value) => {
     return null;
   }
 
-  if (!config.triggerTime) {
-    ElMessage({ plain: true, message: '请选择触发时间', type: 'warning', duration: 3000 });
-    return null;
-  }
-
-  if (config.repeatType !== 'hourly' && !config.triggerDate) {
-    ElMessage({ plain: true, message: '请选择触发日期', type: 'warning', duration: 3000 });
-    return null;
-  }
-
-  if (config.repeatType === 'custom' && config.deadlineType === 'date' && !config.deadlineDate) {
-    ElMessage({ plain: true, message: '请选择截止日期', type: 'warning', duration: 3000 });
+  const scheduleError = getScheduleError(config, taskId);
+  if (scheduleError) {
+    ElMessage({ plain: true, message: scheduleError, type: 'warning', duration: 3000 });
     return null;
   }
 
@@ -1266,37 +1060,12 @@ const buildTaskPayload = async (inputFilter, config = taskDialogForm.value) => {
     return null;
   }
 
-  const activeFieldConfigs = getActiveFieldConfigs(config.selectedFieldKeys);
-  let sourceContext = {
-    baseId: '',
-    sourceTableId: '',
-    sourceTableName: '',
-    sourceViewId: '',
-    sourceViewName: '',
-    profileLinkFieldName: '',
-  };
-  let resolvedTargetTableId = '';
-  let resolvedTargetTableName = '';
-
-  if (config.mode === 'table') {
-    sourceContext = await getCurrentSourceContext(config.profileLinkFieldId, config);
-    resolvedTargetTableId = config.targetType === 'current'
-      ? sourceContext.sourceTableId
-      : config.targetTableId;
-    resolvedTargetTableName = config.targetType === 'current'
-      ? sourceContext.sourceTableName
-      : await getTableNameById(config.targetTableId);
-  } else if (config.targetType === 'existing') {
-    const selection = await bitable.base.getSelection();
-    sourceContext.baseId = selection.baseId || '';
-    resolvedTargetTableId = config.targetTableId;
-    resolvedTargetTableName = await getTableNameById(config.targetTableId);
-  } else {
-    const selection = await bitable.base.getSelection();
-    sourceContext.baseId = selection.baseId || '';
-    resolvedTargetTableId = '';
-    resolvedTargetTableName = MANUAL_TABLE_BASE_NAME;
-  }
+  const activeFieldConfigs = getActiveFieldConfigs(config.selectedFieldKeys, config.outputOptions);
+  const sourceContext = await readScheduleSource(bitable.base, config, config.profileLinkFieldId);
+  const current = config.mode === 'table' && config.targetType === 'current';
+  const resolvedTargetTableId = current ? sourceContext.sourceTableId : config.targetType === 'existing' ? config.targetTableId : '';
+  const resolvedTargetTableName = current ? sourceContext.sourceTableName
+    : resolvedTargetTableId ? await getTableNameById(resolvedTargetTableId) : MANUAL_TABLE_BASE_NAME;
 
   const snapshot = {
     plugin_type: TASK_PLUGIN_TYPE,
@@ -1312,53 +1081,27 @@ const buildTaskPayload = async (inputFilter, config = taskDialogForm.value) => {
     source_view_id: sourceContext.sourceViewId,
     source_view_name: sourceContext.sourceViewName,
     profile_link_field_id: config.profileLinkFieldId || '',
-    profile_link_field_name: sourceContext.profileLinkFieldName,
+    profile_link_field_name: sourceContext.linkFieldName,
     ...(config.mode === 'table' && inputFilter ? { input_filter: inputFilter } : {}),
-    scope: config.scope,
-    row_count: Number(config.rowCount) || 5,
-    manual_urls: config.manualUrls || '',
-    selected_field_keys: [...config.selectedFieldKeys],
-    output_fields: activeFieldConfigs.map(item => ({
-      key: item.key,
-      name: item.name,
-      type: item.type,
-    })),
+    ...buildTaskInput(config, parseManualUrls),
+    ...buildTaskOutput(config, activeFieldConfigs, 'user_id'),
   };
 
-  const schedule = {
-    trigger_date: config.repeatType === 'hourly' ? '' : formatDateValue(config.triggerDate),
-    trigger_time: normalizeTimeValue(config.triggerTime),
-    repeat_type: config.repeatType,
-    freq_num: config.repeatType === 'custom' ? Number(config.freqNum) || 1 : 1,
-    freq_unit: config.repeatType === 'custom' ? config.freqUnit : '',
-    deadline_type: config.repeatType === 'custom' ? config.deadlineType : '',
-    deadline_date: config.repeatType === 'custom' && config.deadlineType === 'date'
-      ? formatDateValue(config.deadlineDate)
-      : '',
-    enabled: !!config.enabled,
-  };
-
-  return {
-    plugin_type: TASK_PLUGIN_TYPE,
-    name: resolvedTargetTableName || MANUAL_TABLE_BASE_NAME,
-    personal_base_token: config.personalBaseToken.trim(),
-    base_id: sourceContext.baseId,
-    schedule,
-    snapshot,
-  };
+  return buildScheduleTaskPayload(config, snapshot, MANUAL_TABLE_BASE_NAME, taskId);
 };
 
 const buildTaskSummary = (task) => {
   const snapshot = task.snapshot || {};
-  const modeLabel = snapshot.mode === 'manual' ? '手动输入' : '从表格选取';
-  const scopeLabel = snapshot.mode === 'manual'
+  const { mode, scope, rowCount } = getTaskSource(snapshot);
+  const modeLabel = mode === 'manual' ? '手动输入' : '从表格选取';
+  const scopeLabel = mode === 'manual'
     ? `${parseManualUrls(snapshot.manual_urls || '').length || 0} 个链接`
-    : snapshot.scope === 'all'
+    : scope === 'all'
       ? '全部行'
-      : snapshot.scope === 'selected'
+      : scope === 'selected'
         ? '选中行'
-        : `前 ${snapshot.row_count || 0} 行`;
-  const fieldCount = Array.isArray(snapshot.selected_field_keys) ? snapshot.selected_field_keys.length : 0;
+        : `前 ${rowCount} 行`;
+  const fieldCount = getTaskFieldKeys(snapshot).length;
   return `${modeLabel} · ${scopeLabel} · 输出字段 ${fieldCount} 个`;
 };
 
@@ -1382,175 +1125,8 @@ const toggleTaskManager = () => {
   taskManagerExpanded.value = !taskManagerExpanded.value;
 };
 
-const updateTaskInList = (taskId, patch = {}) => {
-  taskList.value = taskList.value.map(item => {
-    if (item.id !== taskId) {
-      return item;
-    }
-
-    const nextTask = {
-      ...item,
-      ...patch,
-    };
-
-    if (patch.schedule) {
-      nextTask.schedule = {
-        ...(item.schedule || {}),
-        ...patch.schedule,
-      };
-    }
-
-    return nextTask;
-  });
-};
-
-const buildTaskTimeText = (task) => {
-  const schedule = task.schedule || {};
-  if (schedule.repeat_type === 'custom') {
-    const deadlineText = schedule.deadline_type === 'date' && schedule.deadline_date
-      ? `，截止 ${schedule.deadline_date}`
-      : '，永不结束';
-    return `${schedule.trigger_date || '-'} ${schedule.trigger_time || '-'} · 每 ${schedule.freq_num || 1}${getFreqUnitLabel(schedule.freq_unit)}${deadlineText}`;
-  }
-
-  if (schedule.repeat_type === 'hourly') {
-    return `${schedule.trigger_time || '-'} · ${getRepeatTypeLabel(schedule.repeat_type)}`;
-  }
-
-  return `${schedule.trigger_date || '-'} ${schedule.trigger_time || '-'} · ${getRepeatTypeLabel(schedule.repeat_type)}`;
-};
-
-const parseTaskList = (data) => {
-  if (Array.isArray(data)) return data;
-  if (Array.isArray(data?.list)) return data.list;
-  if (Array.isArray(data?.items)) return data.items;
-  return [];
-};
-
-const loadTaskList = async () => {
-  if (!props.api_key) {
-    taskList.value = [];
-    return;
-  }
-
-  const excludedTaskIds = new Set();
-  pendingTaskRequests.add(excludedTaskIds);
-  taskListLoading.value = true;
-
-  try {
-    const selection = await bitable.base.getSelection();
-    const response = await feishuRequest({
-      url: TASK_API_PATH,
-      method: 'get',
-      headers: { 'authorization': `Bearer ${props.api_key}` },
-      params: {
-        plugin_type: TASK_PLUGIN_TYPE,
-        base_id: selection.baseId || '',
-      },
-    });
-
-    const res = response.data;
-    if (res.sta !== 0) {
-      throw new Error(res.msg || '获取定时任务失败');
-    }
-
-    taskList.value = parseTaskList(res.data).filter(task => !excludedTaskIds.has(task.id));
-  } catch (error) {
-    console.error('获取定时任务失败:', error);
-    ElMessage({ plain: true, message: error.message || '获取定时任务失败', type: 'error', duration: 5000 });
-    taskList.value = [];
-  } finally {
-    pendingTaskRequests.delete(excludedTaskIds);
-    taskListLoading.value = false;
-  }
-};
-
-const copyCurrentFormToTaskDialog = async () => {
-  taskConfigReadId.value++;
-  taskOutputTableId.value = '';
-  taskOutputLoading.value = false;
-  taskOutputError.value = '';
-  fieldReadRequests.delete(taskTableFieldOptions);
-  taskDialogForm.value = {
-    ...getDefaultTaskDialogForm(),
-    mode: formData.value.mode,
-    targetType: formData.value.targetType,
-    profileLinkFieldId: formData.value.profileLinkFieldId,
-    inputFilter: cloneInputFilter(formData.value.inputFilter),
-    scope: formData.value.scope,
-    rowCount: formData.value.rowCount,
-    manualUrls: formData.value.manualUrls,
-    targetTableId: formData.value.targetTableId,
-    writeMode: writeMode.value,
-    fieldMappings: mappingDraft.value.map(item => ({ ...item })),
-    selectedFieldKeys: [...selectedFieldKeys.value],
-  };
-  taskMappingDraft.value = mappingDraft.value.map(item => ({ ...item }));
-  taskTableFieldOptions.value = tableFieldOptions.value.map(field => ({ ...field }));
-  taskOutputTableId.value = tableConfigApplying.value ? '' : mainOutputTableId.value;
-
-  if (formData.value.mode === 'table' && formData.value.profileLinkFieldId) {
-    try {
-      const activeTable = await bitable.base.getActiveTable();
-      taskDialogForm.value.sourceTableId = activeTable.id;
-      taskDialogForm.value.sourceTableName = await activeTable.getName();
-      ensureOption(fieldOptions, {
-        id: formData.value.profileLinkFieldId,
-        name: await getFieldNameById(activeTable.id, formData.value.profileLinkFieldId),
-      });
-    } catch (error) {
-      console.error('同步当前表格配置失败:', error);
-    }
-  }
-
-  if (formData.value.targetType === 'existing' && formData.value.targetTableId) {
-    ensureOption(tableOptions, {
-      id: formData.value.targetTableId,
-      name: await getTableNameById(formData.value.targetTableId),
-    });
-  }
-};
-
-const openCreateTaskDialog = async () => {
-  if (!props.api_key) {
-    ElMessage({ plain: true, message: '请先设置 API Key', type: 'warning', duration: 3000 });
-    return;
-  }
-
-  if (formData.value.mode === 'table') {
-    await getFieldListByType({ silent: true });
-  }
-
-  if (tableOptions.value.length === 0) {
-    await loadTableOptions();
-  }
-
-  taskDialogMode.value = 'create';
-  editingTaskId.value = null;
-  await copyCurrentFormToTaskDialog();
-  taskDialogVisible.value = true;
-  if (taskDialogForm.value.targetType === 'current' && !taskOutputConfigReady.value) {
-    await applyTaskTableOutputConfig(taskDialogForm.value.sourceTableId);
-  }
-};
-
-const prepareInlineScheduleForm = async () => {
-  if (formData.value.mode === 'table') {
-    await getFieldListByType({ silent: true });
-  }
-
-  if (tableOptions.value.length === 0) {
-    await loadTableOptions();
-  }
-
-  if (!taskDialogForm.value.name && !taskDialogForm.value.personalBaseToken) {
-    await copyCurrentFormToTaskDialog();
-  } else {
-    syncMainFormToTaskForm();
-  }
-};
-
 const openEditTaskDialog = async (task) => {
+  if (isTaskBusy(task)) return;
   taskConfigReadId.value++;
   taskOutputTableId.value = '';
   taskOutputLoading.value = false;
@@ -1559,50 +1135,22 @@ const openEditTaskDialog = async (task) => {
   const shouldLoadTables = tableOptions.value.length === 0;
 
   const snapshot = task.snapshot || {};
-  const schedule = task.schedule || {};
 
-  taskDialogMode.value = 'edit';
   editingTaskId.value = task.id;
   taskDialogForm.value = {
-    ...getDefaultTaskDialogForm(),
-    personalBaseToken: task.personal_base_token || '',
-    enabled: task.enabled ?? schedule.enabled ?? true,
-    triggerDate: schedule.trigger_date || '',
-    triggerTime: schedule.trigger_time || '09:00',
-    repeatType: normalizeRepeatType(schedule.repeat_type),
-    freqNum: schedule.freq_num || 1,
-    freqUnit: schedule.freq_unit || 'day',
-    deadlineType: schedule.deadline_type || 'never',
-    deadlineDate: schedule.deadline_date || '',
-    mode: snapshot.mode || 'table',
-    targetType: snapshot.target_type || 'current',
+    ...getEditTaskForm(task, getDefaultTaskDialogForm()),
     profileLinkFieldId: snapshot.profile_link_field_id || '',
     inputFilter: cloneInputFilter(snapshot.input_filter),
-    scope: snapshot.scope || 'n',
-    rowCount: snapshot.row_count || 5,
-    manualUrls: snapshot.manual_urls || '',
-    targetTableId: snapshot.target_table_id || '',
-    writeMode: 'upsert',
-    fieldMappings: [],
-    selectedFieldKeys: Array.isArray(snapshot.selected_field_keys) && snapshot.selected_field_keys.length > 0
-      ? snapshot.selected_field_keys
-      : getDefaultSelectedFieldKeys(),
-    sourceTableId: snapshot.source_table_id || '',
-    sourceTableName: snapshot.source_table_name || '',
-    sourceViewId: snapshot.source_view_id || '',
-    sourceViewName: snapshot.source_view_name || '',
-    resolvedTargetTableId: snapshot.resolved_target_table_id || '',
-    resolvedTargetTableName: snapshot.resolved_target_table_name || '',
-    profileLinkFieldName: snapshot.profile_link_field_name || '',
-    baseId: task.base_id || snapshot.base_id || '',
   };
 
-  ensureOption(fieldOptions, {
+  fieldReadRequests.delete(taskFieldOptions);
+  taskFieldOptions.value = [];
+  ensureOption(taskFieldOptions, {
     id: snapshot.profile_link_field_id || '',
     name: snapshot.profile_link_field_name || '原字段',
   });
   ensureOption(tableOptions, {
-    id: snapshot.target_table_id || '',
+    id: taskDialogForm.value.targetTableId,
     name: snapshot.target_table_name || snapshot.resolved_target_table_name || '原目标表',
   });
 
@@ -1630,147 +1178,33 @@ const saveTask = async () => {
   taskDialogLoading.value = true;
 
   try {
-    const config = JSON.parse(JSON.stringify(form));
+    const source = inDialog ? form : {
+      ...formData.value, ...inlineSchedule.value, selectedFieldKeys: selectedFieldKeys.value,
+    };
+    const config = JSON.parse(JSON.stringify({
+      ...source, fieldMappings: inDialog ? taskMappingDraft.value : mappingDraft.value,
+    }));
     const configTableId = inDialog ? taskOutputTableId.value : mainOutputTableId.value;
     const targetFieldOptions = JSON.parse(JSON.stringify(inDialog ? taskTableFieldOptions.value : tableFieldOptions.value));
-    config.fieldMappings = JSON.parse(JSON.stringify(inDialog ? taskMappingDraft.value : mappingDraft.value));
-    if (taskDialogVisible.value && !taskOutputConfigReady.value) {
+    if (inDialog && !taskOutputConfigReady.value) {
       throw new Error('输出表配置尚未加载完成，请等待加载完成或点击重试');
     }
     const inputFilter = await validateConfiguredInputFilter(config, null, true);
-    const payload = await buildTaskPayload(inputFilter, config);
-    if (!payload) {
-      return;
-    }
-    if (taskDialogVisible.value && !taskOutputConfigReady.value) {
-      throw new Error('输出表配置尚未加载完成，请等待加载完成或点击重试');
-    }
-    const hasIncompleteMapping = config.fieldMappings.some(item => !item.source_key || !item.target_field_id);
-    if (['current', 'existing'].includes(config.targetType) && hasIncompleteMapping) {
-      ElMessage({ plain: true, message: '请完成字段映射后再保存任务', type: 'warning', duration: 3000 });
-      return;
-    }
-    if (config.targetType === 'current' && configTableId !== payload.snapshot.resolved_target_table_id) {
-      throw new Error('来源表已变化，请重新加载该表的字段映射后再保存');
-    }
-    if (['current', 'existing'].includes(config.targetType)) {
-      await saveTableOutputConfig({
-        targetType: config.targetType,
-        targetTableId: config.targetTableId,
-        resolvedTargetTableId: config.targetType === 'current' ? payload.snapshot.resolved_target_table_id : '',
-        writeMode: config.writeMode,
-        fieldMappings: config.fieldMappings,
-        targetFieldOptions,
-      });
-    }
+    const payload = await buildTaskPayload(inputFilter, config, taskId);
+    if (!payload || inDialog !== taskDialogVisible.value || (inDialog && form !== taskDialogForm.value)) return;
+    if (!taskId && warnDuplicateTask(payload.name)) return;
+    const output = getTaskOutputDraft(config, targetFieldOptions, payload.snapshot, configTableId);
+    if (output) await saveTableOutputConfig(output);
+    await saveScheduleTask(taskId, payload);
 
-    const response = await feishuRequest({
-      url: taskId ? `${TASK_API_PATH}/${taskId}` : TASK_API_PATH,
-      method: taskId ? 'put' : 'post',
-      headers: { 'authorization': `Bearer ${props.api_key}` },
-      data: payload,
-    });
-
-    const res = response.data;
-    if (res.sta !== 0) {
-      throw new Error(res.msg || '保存定时任务失败');
-    }
-
-    ElMessage({ plain: true,
-      message: taskId ? '定时任务已更新' : '定时任务已创建',
-      type: 'success',
-      duration: 3000,
-    });
-
-    if (taskDialogForm.value === form) {
-      taskDialogVisible.value = false;
-      taskDialogForm.value = getDefaultTaskDialogForm();
-    }
+    if (inDialog) taskDialogVisible.value = false;
+    else inlineSchedule.value = getDefaultScheduleForm();
     await loadTaskList();
   } catch (error) {
     console.error('保存定时任务失败:', error);
     ElMessage({ plain: true, message: error.message || '保存定时任务失败', type: 'error', duration: 5000 });
   } finally {
     taskDialogLoading.value = false;
-  }
-};
-
-const excludeTaskFromPendingRequests = (taskId) => {
-  for (const excludedTaskIds of pendingTaskRequests) {
-    excludedTaskIds.add(taskId);
-  }
-};
-
-const deleteTask = async (task) => {
-  if (!confirm(`确定删除任务「${getTaskDisplayName(task)}」吗？`)) {
-    return;
-  }
-
-  try {
-    const response = await feishuRequest({
-      url: `${TASK_API_PATH}/${task.id}`,
-      method: 'delete',
-      headers: { 'authorization': `Bearer ${props.api_key}` },
-      data: {},
-    });
-
-    const res = response.data;
-    if (res.sta !== 0) {
-      throw new Error(res.msg || '删除定时任务失败');
-    }
-
-    excludeTaskFromPendingRequests(task.id);
-    ElMessage({ plain: true, message: '定时任务已删除', type: 'success' , duration: 3000 });
-    await loadTaskList();
-  } catch (error) {
-    console.error('删除定时任务失败:', error);
-    ElMessage({ plain: true, message: error.message || '删除定时任务失败', type: 'error', duration: 5000 });
-  }
-};
-
-const toggleTaskStatus = async (task) => {
-  const excludedTaskIds = new Set();
-  pendingTaskRequests.add(excludedTaskIds);
-  try {
-    const nextEnabled = !(task.enabled ?? task.schedule?.enabled);
-    const response = await feishuRequest({
-      url: `${TASK_API_PATH}/${task.id}/toggle`,
-      method: 'post',
-      headers: { 'authorization': `Bearer ${props.api_key}` },
-      data: {
-        enabled: nextEnabled,
-      },
-    });
-
-    const res = response.data;
-    if (res.sta !== 0) {
-      if (res.sta === -1 && res.msg === '任务不存在') {
-        excludeTaskFromPendingRequests(task.id);
-        taskList.value = taskList.value.filter(item => item.id !== task.id);
-      }
-      throw new Error(res.msg || '更新任务状态失败');
-    }
-
-    if (excludedTaskIds.has(task.id)) return;
-
-    const returnedTask = res.data?.task || res.data?.item || res.data;
-    if (returnedTask && typeof returnedTask === 'object') {
-      updateTaskInList(task.id, returnedTask);
-    } else {
-      updateTaskInList(task.id, {
-        enabled: nextEnabled,
-        schedule: {
-          enabled: nextEnabled,
-        },
-      });
-    }
-
-    ElMessage({ plain: true, message: '任务状态已更新', type: 'success' , duration: 3000 });
-  } catch (error) {
-    console.error('更新任务状态失败:', error);
-    ElMessage({ plain: true, message: error.message || '更新任务状态失败', type: 'error', duration: 5000 });
-  } finally {
-    pendingTaskRequests.delete(excludedTaskIds);
   }
 };
 
@@ -1980,7 +1414,7 @@ const handleTaskModeChange = async (mode) => {
 
   taskOutputLoading.value = true;
   try {
-    const table = taskDialogMode.value === 'edit' && form.sourceTableId
+    const table = form.sourceTableId
       ? await bitable.base.getTableById(form.sourceTableId) : await bitable.base.getActiveTable();
     if (taskDialogForm.value !== form || requestId !== taskConfigReadId.value) return;
     form.sourceTableId = table.id;
@@ -1994,11 +1428,10 @@ const handleTaskModeChange = async (mode) => {
 };
 
 onMounted(() => {
-  if (formData.value.mode === 'table') {
-    getFieldListByType({ silent: true });
-    loadCurrentTableFields();
-    loadCurrentTableOutputConfig();
-  }
+  unsubscribeSelectionChange = bitable.base.onSelectionChange(({ data }) => {
+    activeTableId.value = data?.tableId || '';
+  });
+  if (formData.value.mode === 'table') getFieldListByType({ silent: true });
 
   Promise.all([
     loadSelectedFieldKeys(),
@@ -2009,18 +1442,21 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  unsubscribeSelectionChange?.();
+  fieldReadRequests.delete(fieldOptions);
+  fieldReadRequests.delete(taskFieldOptions);
   ++mainConfigReadId.value;
   ++taskConfigReadId.value;
 });
 
-const getMappingSourceFields = (mappings, index, selectedKeys) => {
+const getMappingSourceFields = (mappings, index, selectedKeys, options = FIELD_CONFIG) => {
   const usedSourceKeys = new Set(
     mappings
       .filter((item, itemIndex) => itemIndex !== index && item?.source_key)
       .map(item => item.source_key)
   );
 
-  return FIELD_CONFIG
+  return options
     .filter(field => selectedKeys.includes(field.key))
     .map(field => ({ ...field, disabled: usedSourceKeys.has(field.key) }));
 };
@@ -2047,7 +1483,8 @@ const mappingSourceFields = (index) => getMappingSourceFields(
 const taskMappingSourceFields = (index) => getMappingSourceFields(
   taskMappingDraft.value,
   index,
-  taskDialogForm.value.selectedFieldKeys
+  taskDialogForm.value.selectedFieldKeys,
+  taskDialogForm.value.outputOptions
 );
 const allFieldKeys = FIELD_CONFIG.map(field => field.key);
 const isAllFieldsSelected = computed(() => allFieldKeys.every(key => selectedFieldKeys.value.includes(key)));
@@ -2055,10 +1492,10 @@ const isFieldsPartiallySelected = computed(() =>
   !isAllFieldsSelected.value && selectedFieldKeys.value.some(key => allFieldKeys.includes(key))
 );
 const isTaskAllFieldsSelected = computed(() =>
-  allFieldKeys.every(key => taskDialogForm.value.selectedFieldKeys.includes(key))
+  taskDialogForm.value.outputOptions.every(field => taskDialogForm.value.selectedFieldKeys.includes(field.key))
 );
 const isTaskFieldsPartiallySelected = computed(() =>
-  !isTaskAllFieldsSelected.value && taskDialogForm.value.selectedFieldKeys.some(key => allFieldKeys.includes(key))
+  !isTaskAllFieldsSelected.value && taskDialogForm.value.selectedFieldKeys.length > 0
 );
 const toggleAllFields = (checked) => {
   selectedFieldKeys.value = checked
@@ -2066,9 +1503,8 @@ const toggleAllFields = (checked) => {
     : FIELD_CONFIG.filter(field => field.required).map(field => field.key);
 };
 const toggleAllTaskFields = (checked) => {
-  taskDialogForm.value.selectedFieldKeys = checked
-    ? [...allFieldKeys]
-    : FIELD_CONFIG.filter(field => field.required).map(field => field.key);
+  taskDialogForm.value.selectedFieldKeys = taskDialogForm.value.outputOptions
+    .filter(field => checked || field.required).map(field => field.key);
 };
 const mappingStatus = () => {
   if (formData.value.mode === 'table') {
@@ -2088,24 +1524,25 @@ watch(selectedFieldKeys, (keys) => {
   saveSelectedFieldKeys(keys);
 }, { deep: true });
 
+// 执行和编辑期间保留原表，结束后只处理飞书最后选中的表。
+watch([activeTableId, loading, taskDialogLoading, taskDialogVisible], ([id, running, saving, editing], [previousId]) => {
+  if (!id || running || saving || editing || formData.value.mode !== 'table') return;
+  if (id !== previousId || id !== mainOutputTableId.value) getFieldListByType({ silent: true });
+});
+
 watch(
   () => formData.value.mode,
   (mode) => {
     if (mode === 'table') {
       formData.value.targetType = 'current';
       getFieldListByType({ silent: true });
-      loadCurrentTableFields();
-      loadCurrentTableOutputConfig();
     } else if (formData.value.targetType === 'current') {
       formData.value.targetType = 'new';
     }
 
     if (formData.value.targetType === 'existing' && tableOptions.value.length === 0) {
       loadTableOptions();
-      return;
     }
-
-    syncMainFormToTaskForm();
   }
 );
 
@@ -2116,7 +1553,6 @@ watch(
     mainOutputTableId.value = '';
     tableConfigLoading.value = false;
     tableConfigApplying.value = false;
-    if (targetType === 'current') loadCurrentTableOutputConfig();
     if (targetType === 'existing' && tableOptions.value.length === 0) {
       loadTableOptions();
       return;
@@ -2128,47 +1564,18 @@ watch(
       mappingDraft.value = [];
       writeMode.value = 'upsert';
     } else if (formData.value.targetTableId) {
-      getTableFields(formData.value.targetTableId);
       loadTableOutputConfig(formData.value.targetTableId);
     }
-
-    syncMainFormToTaskForm();
   }
 );
 
-watch([writeMode, mappingDraft], () => {
-  syncMainFormToTaskForm();
-  saveMainTableOutputConfig();
-}, { deep: true, flush: 'sync' });
-
-watch(
-  () => [
-    formData.value.profileLinkFieldId,
-    formData.value.scope,
-    formData.value.inputFilter,
-    formData.value.rowCount,
-    formData.value.manualUrls,
-    formData.value.executionMode,
-  ],
-  async () => {
-    syncMainFormToTaskForm();
-
-    if (formData.value.executionMode === 'schedule') {
-      await prepareInlineScheduleForm();
-    }
-  },
-  { deep: true }
-);
-
-watch(selectedFieldKeys, () => {
-  syncMainFormToTaskForm();
-}, { deep: true });
+watch([writeMode, mappingDraft], saveMainTableOutputConfig, { deep: true, flush: 'sync' });
 
 watch(
   () => formData.value.executionMode,
   async (mode) => {
     if (mode === 'schedule') {
-      await prepareInlineScheduleForm();
+      inlineSchedule.value ??= getDefaultScheduleForm();
     }
   }
 );
@@ -2181,23 +1588,11 @@ watch(
       taskOutputTableId.value = '';
       taskOutputLoading.value = false;
       taskOutputError.value = '';
+      fieldReadRequests.delete(taskFieldOptions);
       fieldReadRequests.delete(taskTableFieldOptions);
       taskDialogForm.value = getDefaultTaskDialogForm();
       taskMappingDraft.value = [];
-      taskDialogMode.value = 'create';
       editingTaskId.value = null;
-    }
-  }
-);
-
-watch(
-  () => taskDialogForm.value.repeatType,
-  (repeatType) => {
-    if (repeatType === 'custom') {
-      taskDialogForm.value.deadlineType = 'date';
-      if (!taskDialogForm.value.deadlineDate) {
-        taskDialogForm.value.deadlineDate = getDefaultDeadlineDate();
-      }
     }
   }
 );
@@ -2290,7 +1685,7 @@ watch(
 
           <el-form-item v-if="formData.mode === 'manual' && formData.targetType === 'existing'" label="">
             <div class="c-label">选择现有表格</div>
-            <el-select v-model="formData.targetTableId" placeholder="请选择" style="width: 100%" @change="loadTableOutputConfig(formData.targetTableId); getTableFields(formData.targetTableId)">
+            <el-select v-model="formData.targetTableId" placeholder="请选择" style="width: 100%" @change="loadTableOutputConfig(formData.targetTableId)">
               <el-option v-for="table in tableOptions" :key="table.id" :label="table.name" :value="table.id" />
             </el-select>
           </el-form-item>
@@ -2386,7 +1781,7 @@ watch(
         <p v-if="taskNotice" class="sub-hint">{{ taskNotice }}</p>
       </div>
 
-      <div v-else class="schedule-inline-panel">
+      <div v-else-if="inlineSchedule" class="schedule-inline-panel">
         <div class="task-dialog-title">定时配置</div>
 
         <el-form label-position="top">
@@ -2403,7 +1798,7 @@ watch(
               </a>
             </div>
             <el-input
-              v-model="taskDialogForm.personalBaseToken"
+              v-model="inlineSchedule.personalBaseToken"
               type="password"
               show-password
               placeholder="输入授权码"
@@ -2415,16 +1810,16 @@ watch(
               <div class="c-label">设置触发时间</div>
               <div class="time-setting-grid">
                 <el-date-picker
-                  v-model="taskDialogForm.triggerDate"
+                  v-model="inlineSchedule.triggerDate"
                   type="date"
                   value-format="YYYY-MM-DD"
                   placeholder="选择日期"
                   style="width: 100%"
-                  :disabled="taskDialogForm.repeatType === 'hourly'"
+                  :disabled="inlineSchedule.repeatType === 'hourly'"
                 />
 
                 <el-time-picker
-                  v-model="taskDialogForm.triggerTime"
+                  v-model="inlineSchedule.triggerTime"
                   value-format="HH:mm"
                   format="HH:mm"
                   placeholder="选择时间"
@@ -2437,22 +1832,22 @@ watch(
           <div class="grid-two">
             <el-form-item>
               <div class="c-label">重复类型</div>
-              <el-select v-model="taskDialogForm.repeatType" style="width: 100%">
+              <el-select v-model="inlineSchedule.repeatType" style="width: 100%">
                 <el-option v-for="item in REPEAT_TYPE_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
               </el-select>
             </el-form-item>
           </div>
 
-          <template v-if="taskDialogForm.repeatType === 'custom'">
+          <template v-if="inlineSchedule.repeatType === 'custom'">
             <div class="grid-two">
               <el-form-item>
                 <div class="time-setting-block">
                   <div class="c-label">重复频率</div>
                   <div class="time-setting-grid">
-                    <el-select v-model="taskDialogForm.freqNum" style="width: 100%">
+                    <el-select v-model="inlineSchedule.freqNum" style="width: 100%">
                       <el-option v-for="item in FREQ_NUM_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
                     </el-select>
-                    <el-select v-model="taskDialogForm.freqUnit" style="width: 100%">
+                    <el-select v-model="inlineSchedule.freqUnit" style="width: 100%">
                       <el-option v-for="item in FREQ_UNIT_OPTIONS" :key="item.value" :label="item.label" :value="item.value" />
                     </el-select>
                   </div>
@@ -2463,19 +1858,19 @@ watch(
                 <div class="time-setting-block">
                   <div class="c-label">截止方式</div>
                   <div class="deadline-setting-grid">
-                    <label class="deadline-radio-option" :class="{ active: taskDialogForm.deadlineType === 'never' }">
-                      <input v-model="taskDialogForm.deadlineType" type="radio" value="never" />
+                    <label class="deadline-radio-option" :class="{ active: inlineSchedule.deadlineType === 'never' }">
+                      <input v-model="inlineSchedule.deadlineType" type="radio" value="never" />
                       <span>永不结束</span>
                     </label>
-                    <label class="deadline-radio-option deadline-radio-option--date" :class="{ active: taskDialogForm.deadlineType === 'date' }">
-                      <input v-model="taskDialogForm.deadlineType" type="radio" value="date" />
+                    <label class="deadline-radio-option deadline-radio-option--date" :class="{ active: inlineSchedule.deadlineType === 'date' }">
+                      <input v-model="inlineSchedule.deadlineType" type="radio" value="date" />
                       <el-date-picker
-                        v-model="taskDialogForm.deadlineDate"
+                        v-model="inlineSchedule.deadlineDate"
                         type="date"
                         value-format="YYYY-MM-DD"
                         placeholder="选择截止日期"
                         style="width: 100%"
-                        :disabled="taskDialogForm.deadlineType !== 'date'"
+                        :disabled="inlineSchedule.deadlineType !== 'date'"
                       />
                     </label>
                   </div>
@@ -2486,7 +1881,7 @@ watch(
 
           <el-form-item class="status-switch-item">
             <div class="c-label">任务状态</div>
-            <el-switch v-model="taskDialogForm.enabled" active-text="开启" inactive-text="" />
+            <el-switch v-model="inlineSchedule.enabled" active-text="开启" inactive-text="" />
           </el-form-item>
         </el-form>
 
@@ -2537,9 +1932,10 @@ watch(
             <div class="task-card-meta">{{ buildTaskTimeText(task) }}</div>
 
             <div class="task-card-actions">
-              <el-button plain size="small" @click.stop="openEditTaskDialog(task)">编辑</el-button>
-              <el-button plain size="small" type="danger" @click.stop="deleteTask(task)">删除</el-button>
-              <div class="task-card-switch-wrap" @click.stop>
+              <el-button plain size="small" :disabled="isTaskBusy(task)" @click.stop="openEditTaskDialog(task)">编辑</el-button>
+              <el-button plain size="small" type="danger" :disabled="isTaskBusy(task)" @click.stop="deleteTask(task, getTaskDisplayName(task))">删除</el-button>
+              <span v-if="isTaskBusy(task)" class="task-card-switch-wrap task-card-switch-label" role="status">处理中…</span>
+              <div v-else class="task-card-switch-wrap" @click.stop>
                 <div
                   class="task-card-switch"
                   :class="{ active: task.enabled }"
@@ -2557,7 +1953,7 @@ watch(
 
     <el-dialog
       v-model="taskDialogVisible"
-      :title="taskDialogMode === 'edit' ? '编辑定时任务' : '新建定时任务'"
+      title="编辑定时任务"
       width="370px"
       class="schedule-edit-dialog"
       :before-close="done => { if (!taskDialogLoading) done(); }"
@@ -2586,12 +1982,12 @@ watch(
                   style="width: 100%"
                   @visible-change="handleLinkFieldDropdownVisibleChange"
                 >
-                  <el-option v-for="field in fieldOptions" :key="field.id" :label="field.name" :value="field.id" />
+                  <el-option v-for="field in taskFieldOptions" :key="field.id" :label="field.name" :value="field.id" />
                 </el-select>
-                <div v-if="taskDialogMode === 'edit' && taskDialogForm.sourceTableId" class="sub-hint">
+                <div v-if="taskDialogForm.sourceTableId" class="sub-hint">
                   来源表：{{ taskDialogForm.sourceTableName || taskDialogForm.sourceTableId }}<template v-if="taskDialogForm.sourceViewId"> · 视图：{{ taskDialogForm.sourceViewName || taskDialogForm.sourceViewId }}</template>
                 </div>
-                <div v-else class="sub-hint">创建任务时使用当前表和视图。</div>
+                <div v-else class="sub-hint">使用当前表和视图。</div>
               </el-form-item>
 
               <el-form-item>
@@ -2619,6 +2015,9 @@ watch(
                   :rows="4"
                   placeholder="请输入作者主页链接，支持批量输入（多个链接请换行或用逗号分隔）"
                 />
+                <div v-if="taskDialogForm.manualLimit" class="sub-hint">
+                  此任务按原设置只执行去重后的前 {{ taskDialogForm.manualLimit }} 条链接。
+                </div>
               </el-form-item>
             </template>
 
@@ -2666,7 +2065,7 @@ watch(
                 </el-checkbox>
                 <el-checkbox-group v-model="taskDialogForm.selectedFieldKeys" class="field-checkbox-group">
                   <el-checkbox
-                    v-for="field in FIELD_CONFIG"
+                    v-for="field in taskDialogForm.outputOptions"
                     :key="field.key"
                     :label="field.key"
                     class="field-checkbox-item"
@@ -2810,7 +2209,7 @@ watch(
         <div class="dialog-footer">
           <el-button :disabled="taskDialogLoading" @click="taskDialogVisible = false">取消</el-button>
           <el-button color="#a8071a" :loading="taskDialogLoading" :disabled="!taskOutputConfigReady" @click="saveTask">
-            {{ taskDialogMode === 'edit' ? '保存修改' : '创建任务' }}
+            保存修改
           </el-button>
         </div>
       </template>

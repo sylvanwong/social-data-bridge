@@ -25,9 +25,10 @@ for (const [page, name] of [['VideoDataFetch', 'fetchVideoDataByRows'], ['Blogge
     const run = fn(page, name, {
       executionResult, stopRequested, props: { api_key: 'test', productDetail: false },
       showToast() {}, taskFeedback: { recordFailure() {} }, buildFeishuApiPath: x => x,
-      feishuRequest: async () => { calls++; return calls === 2 ? { data: { sta: 1, msg: '链接失效' } } : { data: { sta: 0, data: { id: calls } } }; },
+      feishuRequest: async request => { calls++; requests.push(request); return calls === 2 ? { data: { sta: 1, msg: '链接失效' } } : { data: { sta: 0, data: { id: calls } } }; },
       assertMounted: x => x, createMediaTask: async url => { calls++; if (calls === 2) throw new Error('链接失效'); return url; }, pollMediaTask: async () => ({}),
     });
+    const requests = [];
     let writes = 0;
     await run(['a', 'b', 'c', 'd'].map(url => ({ url })), { activeFieldConfigs: [], onSuccess: async () => {
       writes++; if (writes === 2) { stopRequested.value = true; throw Object.assign(new Error('写入超时'), { writeUncertain: true }); }
@@ -35,6 +36,7 @@ for (const [page, name] of [['VideoDataFetch', 'fetchVideoDataByRows'], ['Blogge
     } });
     executionResult.finish({ stopped: true });
     const r = executionResult.result.value;
+    if (page === 'XhsDownload') assert.deepEqual(requests.map(request => request.data.source), Array(3).fill('feishu_bitable_xhs_download'));
     assert.equal(r.writtenCount, 1);
     assert.equal(r.failed, 1);
     assert.deepEqual(r.failedItems.map(x => x.url), ['b', 'c']);
