@@ -20,6 +20,13 @@ html {
   --el-color-primary-dark-2: #860515;
 }
 
+.field-checkbox-item .field-platform-hint {
+  margin-left: 6px;
+  color: #86909c;
+  font-size: var(--app-font-size-caption);
+  font-weight: var(--app-font-weight-regular);
+}
+
 /* 目标表读取使用局部状态提示，不遮挡其他表单。 */
 .table-config-feedback {
   display: flex;

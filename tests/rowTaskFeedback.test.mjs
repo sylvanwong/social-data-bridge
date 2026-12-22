@@ -1,3 +1,4 @@
+import { saveTableDraft } from '../src/utils/tableOutputConfig.mjs';
 import { useTaskExecutionResult } from '../src/composables/useTaskExecutionResult.mjs';
 import { extractHttpUrls } from '../src/utils/sourceLinks.mjs';
 import test from 'node:test';
@@ -83,8 +84,9 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
   test(`${page}: 输出配置未读到时提示重新加载，加载成功后同页保存且不覆盖旧配置`, async () => {
     const writes = [];
     const b = {
-      mainOutputTableId: ref('target'), taskDialogVisible: ref(false), taskOutputTableId: ref('target'),
-      tableConfigsLoaded: ref(false), loadedTableConfigs: ref(new Set()),
+      saveTableDraft, formData: ref({}), tableOutputConfigs: ref({ target: { write_mode: 'append', field_mappings: [] } }),
+      mainOutputTableId: ref(''), taskDialogVisible: ref(false), taskOutputTableId: ref(''),
+      tableConfigsLoaded: ref(false),
       persistTableOutputConfig: async config => { writes.push(config); return true; },
     };
     const save = extract(page, 'saveTableOutputConfig', b);
@@ -95,7 +97,7 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
       return true;
     });
     assert.deepEqual(writes, []);
-    b.tableConfigsLoaded.value = true; b.loadedTableConfigs.value.add('target');
+    b.tableConfigsLoaded.value = true; b.mainOutputTableId.value = 'target';
     assert.equal(await save(config), true);
     assert.deepEqual(writes.map(({ saveRevision, ...config }) => config), [{ targetTableId: 'target', writeMode: 'upsert', fieldMappings: [] }]);
   });
@@ -446,7 +448,8 @@ test('小红书下载逐行提交本次勾选的输出字段', async t => {
   });
   assert.equal(result.successCount, 2);
   assert.deepEqual(sent, links.map(url => ({
-    url, selected_field_keys: ['origin_cover_text', 'download_addr_attachment'], version: 'test-version',
+    url, source: 'feishu_bitable_xhs_download',
+    selected_field_keys: ['origin_cover_text', 'download_addr_attachment'], version: 'test-version',
   })));
 });
 

@@ -1,3 +1,5 @@
+import { parseManualUrls } from '../src/utils/sourceLinks.mjs';
+import { getTaskSourceView, readScheduleSource, getDefaultScheduleForm, buildTaskInput, buildScheduleTaskPayload, buildTaskOutput, getEditTaskForm, getScheduleError } from '../src/utils/taskSchedule.mjs';
 import { useTaskExecutionResult } from '../src/composables/useTaskExecutionResult.mjs';
 import { buildTaskExecutionResult } from '../src/utils/taskExecutionResult.mjs';
 import { readRecordIds, readUniqueSourceLinks, readSourceRows } from '../src/utils/sourceTableRows.mjs';
@@ -8,18 +10,24 @@ import fs from 'node:fs';
 import { nextTick } from 'vue';
 import { parse } from '@vue/compiler-sfc';
 import { parse as parseJS } from '@babel/parser';
-import { createTableConfigSaver, parseTableConfigList } from '../src/utils/tableOutputConfig.mjs';
+import { applyTableOutput, getTaskOutputDraft, saveTableDraft, createTableConfigSaver, parseTableConfigList } from '../src/utils/tableOutputConfig.mjs';
 import { bitable, FieldType, DateFormatter, NumberFormatter } from '@lark-base-open/js-sdk';
-import { loadRequestModule } from './helpers/requestService.mjs';
+import { loadRequestModule, loadScheduleTaskListModule } from './helpers/requestService.mjs';
 
 const { buildFeishuApiPath } = loadRequestModule();
 
 // Exercise the real page handlers, substituting only their SDK and external dependencies.
 function pageHandler(page, name, bindings) {
-  bindings = { parseTableConfigList, readRecordIds, readUniqueSourceLinks, readSourceRows, tableConfigSaveSequence: 0, tableConfigSaveRevisions: new Map(), tableConfigSaves: new Map(), tableConfigsReadId: { value: 0 }, ensureMainTableOutputConfig: async () => {}, resolveWritableField, taskFeedback: { toastLoading: { value: false }, recordFailure() {}, fail() {} }, feedback: { begin() {}, progress() {}, finish() {}, fail() {}, hide() {} }, nextTick, recoveryRequiresReopen: { value: false }, hasRecoverableTask: { value: false }, componentUnmounted: false, formData: { value: {} }, fieldListLoading: { value: false }, linkFieldContext: { tableId: '', viewId: '', fieldName: '', pendingSelection: null }, writeMode: { value: 'upsert' }, editingTaskId: { value: null }, taskMappingDraft: { value: [] }, mappingDraft: { value: [] }, taskOutputLoading: { value: false }, taskOutputError: { value: '' }, taskOutputTableId: { value: '' }, taskOutputConfigReady: { value: true }, taskDialogVisible: { value: false }, tableConfigApplying: { value: false }, mainOutputTableId: { value: '' }, mainConfigReadId: { value: 0 }, taskConfigReadId: { value: 0 }, fieldReadRequests: new WeakMap(), taskTableFieldOptions: { value: [] }, tableFieldOptions: { value: [] }, ...bindings };
+  bindings = {
+    isTaskBusy: () => false, warnDuplicateTask: () => false, taskFieldOptions: { value: [] }, taskFieldListLoading: { value: false },
+    getTaskSourceView, readScheduleSource, getDefaultScheduleForm, buildTaskInput, parseManualUrls, inlineSchedule: { value: {} }, selectedFieldKeys: { value: [] }, applyTableOutput, getTaskOutputDraft, saveTableDraft, parseTableConfigList, readRecordIds, readUniqueSourceLinks, readSourceRows, tableConfigSaveSequence: 0, tableConfigSaveRevisions: new Map(), tableConfigSaves: new Map(), tableConfigsReadId: { value: 0 }, ensureMainTableOutputConfig: async () => {}, resolveWritableField, taskFeedback: { toastLoading: { value: false }, recordFailure() {}, fail() {} }, feedback: { begin() {}, progress() {}, finish() {}, fail() {}, hide() {} }, nextTick, recoveryRequiresReopen: { value: false }, hasRecoverableTask: { value: false }, componentUnmounted: false, formData: { value: {} }, fieldListLoading: { value: false }, linkFieldContext: { tableId: '', viewId: '', fieldName: '', pendingSelection: null }, writeMode: { value: 'upsert' }, editingTaskId: { value: null }, taskMappingDraft: { value: [] }, mappingDraft: { value: [] }, taskOutputLoading: { value: false }, taskOutputError: { value: '' }, taskOutputTableId: { value: '' }, taskOutputConfigReady: { value: true }, taskDialogVisible: { value: false }, tableConfigApplying: { value: false }, mainOutputTableId: { value: '' }, mainConfigReadId: { value: 0 }, taskConfigReadId: { value: 0 }, fieldReadRequests: new WeakMap(), taskTableFieldOptions: { value: [] }, tableFieldOptions: { value: [] }, ...bindings };
   bindings.buildFeishuApiPath ??= buildFeishuApiPath;
   bindings.feishuRequest ??= config => bindings.request(config);
   bindings.ElMessage ??= bindings.ElNotification;
+  if (name === 'saveTask') {
+    const useScheduleTaskList = loadScheduleTaskListModule(bindings);
+    bindings.saveScheduleTask = useScheduleTaskList(bindings.props, bindings.TASK_PLUGIN_TYPE).saveScheduleTask;
+  }
   if (!bindings.taskFeedbackBound) {
     bindings.taskFeedback = { ...bindings.taskFeedback, recordFailure: (error) => bindings.ElNotification?.({message: error.message || error}), fail: (error) => bindings.ElNotification?.({message: error.message || error}) };
     bindings.taskFeedbackBound = true;
@@ -40,9 +48,6 @@ function pageHandler(page, name, bindings) {
         bindings[helper] = pageHandler(page, helper, bindings);
       }
     }
-  }
-  if (page === 'ProfileFetch' && name === 'saveTask') {
-    bindings.syncMainFormToTaskForm = pageHandler(page, 'syncMainFormToTaskForm', bindings);
   }
   if (name !== 'cloneFieldMappings' && !bindings.cloneFieldMappings && declarations.some(node => node.id.name === 'cloneFieldMappings')) {
     bindings.cloneFieldMappings = pageHandler(page, 'cloneFieldMappings', bindings);
@@ -208,22 +213,23 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
     const filter = { version: 1, table_id: 'A', groups: [[{ field_id: 'text', field_type: 1, operator: 'eq', value: '原条件' }]] };
     for (const change of ['clear', 'edit', 'add']) {
       const initial = change === 'add' ? null : cloneInputFilter(filter);
-      const config = { mode: 'table', targetType: 'current', scope: 'all', personalBaseToken: 'test-only', triggerTime: '09:00', repeatType: 'hourly', selectedFieldKeys: [], fieldMappings: [], inputFilter: cloneInputFilter(initial) };
+      const targetType = page === 'ProfileFetch' ? 'new' : 'current';
+      const config = { mode: 'table', targetType, scope: 'all', personalBaseToken: 'test-only', triggerTime: '09:00', repeatType: 'hourly', selectedFieldKeys: [], outputOptions: [], fieldMappings: [], inputFilter: cloneInputFilter(initial) };
       let submitted, validations = 0;
       const bindings = {
         taskDialogForm: { value: config }, cloneInputFilter, validateBaseForm: () => true,
         mainOutputTableId: { value: 'A' }, taskOutputTableId: { value: 'A' },
-        ensureScheduleTableContext: async () => true, getWriteFieldConfigs: () => [], getActiveFieldConfigs: () => [],
+        bitable, getWriteFieldConfigs: () => [], getActiveFieldConfigs: () => [],
         normalizeTargetType: value => value, normalizeWorkFetchRange: value => value, getTableName: () => 'test',
-        getCurrentSourceContext: async () => {
+        readScheduleSource: async () => {
           if (change === 'clear') config.inputFilter = null;
           if (change === 'edit') config.inputFilter.groups[0][0].value = '新条件';
           if (change === 'add') config.inputFilter = cloneInputFilter(filter);
           return { baseId: 'base', sourceTableId: 'A', sourceTableName: 'A', sourceViewId: 'view' };
         },
-        TASK_PLUGIN_TYPE: 'test', MANUAL_TABLE_BASE_NAME: 'test', normalizeTimeValue: value => value,
+        TASK_PLUGIN_TYPE: 'test', MANUAL_TABLE_BASE_NAME: 'test', buildScheduleTaskPayload, buildTaskOutput, getScheduleError,
         taskDialogLoading: { value: false }, taskDialogVisible: { value: true }, editingTaskId: { value: '' },
-        props: { api_key: 'test-only' }, TASK_API_PATH: '/test', ElNotification() {}, console,
+        props: { api_key: 'test-only' }, ElNotification() {}, console,
         validateConfiguredInputFilter: async value => {
           validations++;
           return prepareInputFilter(value.inputFilter, [{ id: 'text', name: '文本', type: 1 }], 'A');
@@ -422,6 +428,23 @@ test('作品详情：接口成功后本地写入失败，不把异常写入作�
   assert.match(notifications[0].message, /写入失败.*e11 is not iterable/);
 });
 
+test('作品详情失败时，是否带货排第一不覆盖原标记，也不改写后面的列', async () => {
+  const writes = [];
+  const table = { getFieldById: async id => ({ setValue: async (_, value) => writes.push({ id, value }) }) };
+  const bindings = {
+    console: { log() {}, error() {} }, stopRequested: { value: false }, props: { api_key: 'test-only' },
+    showToast() {}, request: async () => ({ data: { sta: 1, msg: '笔记不存在' } }),
+  };
+  bindings.writeErrorMessageToFirstField = pageHandler('VideoDataFetch', 'writeErrorMessageToFirstField', bindings);
+  const fetch = pageHandler('VideoDataFetch', 'fetchVideoDataByRows', bindings);
+  const result = await fetch([{ recordId: 'row', url: 'https://example.test' }], {
+    sourceTable: table, writeFailureToCurrent: true, fieldNameToId: { 是否带货: 'goods', 标题: 'title' },
+    activeFieldConfigs: [{ key: 'is_goods_note', name: '是否带货' }, { key: 'title', name: '标题' }],
+  });
+  assert.equal(result.failCount, 1);
+  assert.deepEqual(writes, []);
+});
+
 test('作品详情失败信息写回源表，切表后不会写入新当前表', async () => {
   const writes = [];
   const table = { getFieldById: async id => ({ setValue: async (record, value) => writes.push({ id, record, value }) }) };
@@ -441,25 +464,24 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
   test(`${page}：在 B 表编辑 A 表任务，保存和字段选项仍使用 A 表原视图`, async () => {
     const { prepareInputFilter } = await import('../src/utils/inputFilter.mjs');
     const filter = { version: 1, table_id: 'A', groups: [[{ field_id: 'A-link', field_type: 1, operator: 'not_empty' }]] };
-    const config = { mode: 'table', sourceTableId: 'A', sourceViewId: 'A-view', baseId: 'base', targetType: 'current', scope: 'all', personalBaseToken: 'test', triggerTime: '09:00', repeatType: 'hourly', selectedFieldKeys: [], videoLinkFieldId: 'A-link', profileLinkFieldId: 'A-link', inputFilter: filter };
+    const config = { mode: 'table', sourceTableId: 'A', sourceViewId: 'A-view', baseId: 'base', targetType: 'current', scope: 'all', personalBaseToken: 'test', triggerTime: '09:00', repeatType: 'hourly', selectedFieldKeys: [], outputOptions: [], videoLinkFieldId: 'A-link', profileLinkFieldId: 'A-link', inputFilter: filter };
     let failTable = false, failView = false;
     const meta = [{ id: 'A-link', name: '原表链接', type: 1 }];
     const view = { id: 'A-view', getName: async () => '原视图', getFieldMetaList: async () => meta };
     const table = { id: 'A', getName: async () => '原表', getFieldMetaList: async () => meta,
       getViewById: async id => { assert.equal(id, 'A-view'); if (failView) throw new Error('视图已删除'); return view; },
       getActiveView: async () => ({ ...view, id: 'other-view' }) };
-    const current = { id: 'B', getName: async () => '当前表', getActiveView: async () => ({ ...view, id: 'B-view' }), getFieldMetaList: async () => [] };
-    const bindings = { taskDialogForm: { value: config }, taskDialogMode: { value: 'edit' }, taskDialogVisible: { value: true },
-      fieldOptions: { value: [] }, FieldType: { Url: 15, Text: 1 }, console: { error() {} }, ElNotification() {}, showErrorMsg() {},
+    const current = { id: 'B', getName: async () => '当前表', getActiveView: async () => ({ ...view, id: 'B-view' }),
+      getFieldMetaList: async () => [{ id: 'B-link', name: '当前表链接', type: 1 }] };
+    const bindings = { taskDialogForm: { value: config }, taskDialogVisible: { value: true },
+      fieldOptions: { value: [] }, taskFieldOptions: { value: [] }, FieldType: { Url: 15, Text: 1 }, console: { error() {} }, ElNotification() {}, showErrorMsg() {},
       bitable: { base: { getSelection: async () => ({ baseId: 'base', tableId: 'B' }), getActiveTable: async () => current,
         getTableById: async id => { assert.equal(id, 'A'); if (failTable) throw new Error('原表无权限'); return table; } } },
-      getFieldNameById: async (id) => id === 'A' ? '原表链接' : '错误表链接', prepareInputFilter,
+      prepareInputFilter,
       inputFilterEditor: { value: null }, taskInputFilterEditor: { value: null }, validateBaseForm: () => true,
       getWriteFieldConfigs: () => [], getActiveFieldConfigs: () => [], normalizeTargetType: x => x, normalizeWorkFetchRange: x => x,
-      getTableName: () => 'output', TASK_PLUGIN_TYPE: 'test', MANUAL_TABLE_BASE_NAME: 'output', normalizeTimeValue: x => x,
+      getTableName: () => 'output', TASK_PLUGIN_TYPE: 'test', MANUAL_TABLE_BASE_NAME: 'output', buildScheduleTaskPayload, buildTaskOutput, getScheduleError,
     };
-    bindings.ensureScheduleTableContext = pageHandler(page, 'ensureScheduleTableContext', bindings);
-    bindings.getCurrentSourceContext = pageHandler(page, 'getCurrentSourceContext', bindings);
     const validate = pageHandler(page, 'validateConfiguredInputFilter', bindings);
     const build = pageHandler(page, 'buildTaskPayload', bindings);
     const loadFields = pageHandler(page, page === 'ProfileFetch' ? 'loadFieldOptions' : 'getFieldListByType', bindings);
@@ -467,17 +489,23 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
     const payload = await build(prepared);
     assert.equal(payload.snapshot.source_table_id, 'A');
     assert.equal(payload.snapshot.source_view_id, 'A-view');
+    if (page === 'ProfileFetch') assert.equal(payload.snapshot.profile_link_field_name, '原表链接');
     if (page !== 'ProfileFetch') assert.equal(payload.snapshot.resolved_target_table_id, 'A');
     await loadFields({ silent: true });
-    assert.deepEqual(bindings.fieldOptions.value, [{ id: 'A-link', name: '原表链接' }]);
+    assert.deepEqual(bindings.taskFieldOptions.value, [{ id: 'A-link', name: '原表链接' }]);
+    assert.deepEqual(bindings.fieldOptions.value, []);
     failView = true;
     await assert.rejects(build(prepared), /视图/);
     failView = false; failTable = true;
     await assert.rejects(validate(config), /原表无权限/);
-    assert.equal(await build(prepared), null);
+    await assert.rejects(build(prepared), /无法访问任务来源表/);
     failTable = false;
-    bindings.taskDialogMode.value = 'create';
+    bindings.taskDialogVisible.value = false;
     config.inputFilter = null;
+    delete config.sourceTableId;
+    delete config.sourceViewId;
+    config.profileLinkFieldId = 'B-link';
+    config.videoLinkFieldId = 'B-link';
     const created = await build(null);
     assert.equal(created.snapshot.source_table_id, 'B');
     assert.equal(created.snapshot.source_view_id, 'B-view');
@@ -493,7 +521,7 @@ function videoLinkFieldPage() {
     fieldListLoading: { value: false }, fieldReadRequests: new WeakMap(),
     linkFieldContext: { tableId: 'A', viewId: 'A-view', fieldName: '作品链接', pendingSelection: null },
     loading: { value: false }, taskDialogLoading: { value: false },
-    taskDialogVisible: { value: false }, taskDialogMode: { value: 'create' },
+    taskDialogVisible: { value: false },
     taskDialogForm: { value: { videoLinkFieldId: 'saved-link' } },
     mainOutputTableId: { value: 'A' },
     applyTableConfig: async id => outputTables.push(id),
@@ -600,7 +628,6 @@ test('作品详情切表：执行中和编辑旧任务时保留来源，结束�
     page.tables.set('C', [{ id: 'C-link', name: '作品链接', type: FieldType.Url }]);
     if (busy === 'edit') {
       page.taskDialogVisible.value = true;
-      page.taskDialogMode.value = 'edit';
     } else {
       page[busy].value = true;
     }
@@ -656,15 +683,15 @@ test('作品详情：执行或保存期间不通过下拉刷新改变当前来�
 });
 
 test('VideoDataFetch：跨表编辑保存任务时，字段映射写入原来源表', async () => {
-  const config = { mode: 'table', targetType: 'current', sourceTableId: 'A', resolvedTargetTableId: 'A', fieldMappings: [], writeMode: 'upsert' };
+  const config = { mode: 'table', targetType: 'current', sourceTableId: 'A', resolvedTargetTableId: 'A', fieldMappings: [{ source_key: 'name', target_field_id: 'mapped' }], writeMode: 'upsert' };
   const writes = [];
   const bindings = {
-    taskDialogForm: { value: config }, taskDialogMode: { value: 'edit' }, editingTaskId: { value: 'task' }, taskDialogLoading: { value: false }, taskDialogVisible: { value: true },
+    taskDialogForm: { value: config }, editingTaskId: { value: 'task' }, taskDialogLoading: { value: false }, taskDialogVisible: { value: true },
     tableConfigsLoaded: { value: true }, mainOutputTableId: { value: 'A' }, taskOutputTableId: { value: 'A' },
     formData: { value: {} }, tableConfigSaving: { value: false }, tableConfigSaveStatus: { value: '' }, tableOutputConfigs: { value: {} }, tableFieldOptions: { value: [] }, FIELD_CONFIG: [],
     bitable: { base: { getActiveTable: async () => ({ id: 'B' }), getSelection: async () => ({ baseId: 'base' }) } },
-    getTableNameById: async id => id, props: { api_key: 'test' }, TASK_PLUGIN_TYPE: 'test', TABLE_CONFIG_API_PATH: '/mapping', TASK_API_PATH: '/tasks',
-    validateConfiguredInputFilter: async () => null, buildTaskPayload: async () => ({ snapshot: { source_table_id: 'A' } }),
+    getTableNameById: async id => id, props: { api_key: 'test' }, TASK_PLUGIN_TYPE: 'test', TABLE_CONFIG_API_PATH: '/mapping',
+    validateConfiguredInputFilter: async () => null, buildTaskPayload: async () => ({ snapshot: { source_table_id: 'A', resolved_target_table_id: 'A' } }),
     request: async args => { writes.push(args); return { data: { sta: 0 } }; },
     ElNotification() {}, console, getDefaultTaskDialogForm: () => ({}), loadTaskList: async () => {},
   };
@@ -952,9 +979,10 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
       const bindings = {
         taskDialogLoading,
         taskDialogForm: { value: { targetType: 'existing', targetTableId: 'target', fieldMappings: [] } },
+        taskOutputTableId: { value: 'target' },
         taskMappingDraft: { value: [] }, mappingDraft: { value: [] },
-        taskDialogMode: { value: 'edit' }, taskDialogVisible: { value: true },
-        editingTaskId: { value: 'task' }, props: { api_key: 'test-only' }, TASK_API_PATH: '/tasks',
+        taskDialogVisible: { value: true },
+        editingTaskId: { value: 'task' }, props: { api_key: 'test-only' },
         normalizeTargetType: type => type,
         validateConfiguredInputFilter: async () => null,
         buildTaskPayload: async () => {
@@ -985,12 +1013,12 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch']) {
         taskDialogForm: { value: config }, formData: { value: config },
         taskMappingDraft: { value: [] }, mappingDraft: { value: [] },
         tableConfigSaving: { value: false }, tableConfigSaveStatus: { value: '' },
-        tableConfigsLoaded: { value: true }, loadedTableConfigs: { value: new Set(['target']) },
+        tableConfigsLoaded: { value: true },
         mainOutputTableId: { value: 'target' }, taskOutputTableId: { value: 'target' }, tableConfigApplying: { value: false },
         tableOutputConfigs: { value: { target: oldConfig } }, tableFieldOptions: { value: [] },
-        taskDialogMode: { value: 'edit' }, editingTaskId: { value: 'task' },
+        editingTaskId: { value: 'task' },
         props: { api_key: 'test-only' }, TASK_PLUGIN_TYPE: 'test',
-        TASK_API_PATH: '/tasks', TABLE_CONFIG_API_PATH: '/output-config', FIELD_CONFIG: [],
+        TABLE_CONFIG_API_PATH: '/output-config', FIELD_CONFIG: [],
         bitable: { base: { getSelection: async () => ({ baseId: 'base' }),
           getTableById: async () => ({ getName: async () => '目标表' }) } },
         getTableNameById: async () => '目标表',
@@ -1007,7 +1035,7 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch']) {
       };
       bindings.saveTableOutputConfig = pageHandler(page, 'saveTableOutputConfig', bindings);
       await pageHandler(page, 'saveTask', bindings)();
-      assert.deepEqual(calls, failed ? ['/output-config'] : ['/output-config', '/tasks/task']);
+      assert.deepEqual(calls, failed ? ['/output-config'] : ['/output-config', '/socialdatax/api/v1/feishu/schedule/tasks/task']);
       assert.deepEqual(bindings.tableOutputConfigs.value.target, failed ? oldConfig : savedConfig);
       assert.equal(bindings.tableConfigSaveStatus.value, failed ? '保存失败' : '已保存');
       assert.equal(bindings.tableConfigSaving.value, false);
@@ -1033,7 +1061,7 @@ for (const [page, loader] of [
       const config = { targetType: 'existing', targetTableId: 'target', writeMode: 'upsert', fieldMappings: [...mapping] };
       const bindings = {
         props: { api_key: 'test-only' }, TABLE_CONFIGS_API_PATH: '/configs', TABLE_CONFIG_API_PATH: '/config', TASK_PLUGIN_TYPE: 'test',
-        tableConfigsLoaded: { value: true }, loadedTableConfigs: { value: new Set(['target']) },
+        tableConfigsLoaded: { value: true },
         mainOutputTableId: { value: 'target' }, taskOutputTableId: { value: 'target' }, tableConfigApplying: { value: false },
         tableConfigLoading: { value: false }, tableConfigSaving: { value: false }, tableConfigSaveStatus: { value: '' },
         tableOutputConfigs: { value: cached }, taskDialogForm: { value: config }, formData: { value: config },
@@ -1060,6 +1088,7 @@ for (const [page, loader] of [
         bindings.getTableConfig = pageHandler(page, 'getTableConfig', bindings);
         bindings.applyTableConfig = pageHandler(page, 'applyTableConfig', bindings);
       }
+      bindings.taskDialogVisible = { value: loader === 'applyTaskTableOutputConfig' };
       const load = pageHandler(page, loader, bindings);
       const save = pageHandler(page, 'saveTableOutputConfig', bindings);
       await load('target');
@@ -1070,11 +1099,13 @@ for (const [page, loader] of [
       assert.deepEqual(bindings.tableOutputConfigs.value, cached);
       assert.deepEqual(bindings.mappingDraft.value, mapping);
       assert.deepEqual(bindings.taskMappingDraft.value, mapping);
-      await assert.rejects(() => save(config), /读取/);
+      await assert.rejects(() => save(config), /重试加载后再保存/);
       assert.equal(writes, 0);
       failed = false;
       await load('target');
       await assert.doesNotReject(() => save({ ...config, fieldMappings: [] }));
+      assert.equal(writes, 0, '空配置未改变');
+      await save({ ...config, fieldMappings: mapping });
       assert.equal(writes, 1);
     });
   }
@@ -1091,12 +1122,13 @@ for (const targetType of ['current', 'existing']) {
         let requests = 0;
         const bindings = {
           taskDialogLoading: { value: false }, taskDialogVisible: { value: inDialog },
+          formData: { value: { targetType, targetTableId: targetType === 'existing' ? 'target' : '' } },
           taskDialogForm: { value: { targetType, targetTableId: targetType === 'existing' ? 'target' : '' } },
           mainOutputTableId: { value: targetType === 'current' ? 'source' : 'target' },
           taskOutputTableId: { value: targetType === 'current' ? 'source' : 'target' },
           mappingDraft: { value: inDialog ? other : selected },
           taskMappingDraft: { value: inDialog ? selected : other },
-          editingTaskId: { value: inDialog ? 'task' : null }, props: { api_key: 'test-only' }, TASK_API_PATH: '/tasks',
+          editingTaskId: { value: inDialog ? 'task' : null }, props: { api_key: 'test-only' },
           validateConfiguredInputFilter: async () => null,
           buildTaskPayload: async () => ({ name: 'task', snapshot: { resolved_target_table_id: targetType === 'current' ? 'source' : 'target' } }),
           saveTableOutputConfig: async config => {
@@ -1132,25 +1164,6 @@ for (const targetType of ['current', 'existing']) {
   }
 }
 
-test('BloggerInfoFetch：初始化定时表单保留主页面写入方式及映射，草稿相互独立', async () => {
-  const mappings = [{ source_key: 'name', target_field_id: 'custom-field' }];
-  const bindings = {
-    taskDialogForm: { value: {} }, taskMappingDraft: { value: [] },
-    getDefaultTaskDialogForm: () => ({ writeMode: 'upsert', fieldMappings: [] }),
-    formData: { value: { mode: 'manual', targetType: 'existing', targetTableId: 'target' } },
-    writeMode: { value: 'append' }, mappingDraft: { value: mappings }, selectedFieldKeys: { value: [] },
-    cloneInputFilter: () => null, ensureOption() {}, tableOptions: { value: [] },
-    getTableNameById: async () => '目标表',
-  };
-  await pageHandler('BloggerInfoFetch', 'copyCurrentFormToTaskDialog', bindings)();
-  assert.equal(bindings.taskDialogForm.value.writeMode, 'append');
-  assert.deepEqual(bindings.taskDialogForm.value.fieldMappings, mappings);
-  assert.deepEqual(bindings.taskMappingDraft.value, mappings);
-  bindings.taskMappingDraft.value[0].target_field_id = 'edited';
-  assert.equal(mappings[0].target_field_id, 'custom-field');
-  assert.equal(bindings.taskDialogForm.value.fieldMappings[0].target_field_id, 'custom-field');
-});
-
 test('ProfileFetch：打开另一张表的任务只加载弹窗草稿，主页面映射和字段不变', async () => {
   const main = [{ source_key: 'name', target_field_id: 'A-field' }];
   const task = [{ source_key: 'name', target_field_id: 'B-field' }];
@@ -1175,8 +1188,8 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
     const writes = [], pending = [];
     const config = { targetType: 'existing', targetTableId: 'A', writeMode: 'append' };
     const bindings = {
-      formData: { value: config }, mainOutputTableId: { value: 'A' },
-      tableConfigsLoaded: { value: false }, loadedTableConfigs: { value: new Set() },
+      formData: { value: config }, mainOutputTableId: { value: '' },
+      tableConfigsLoaded: { value: false },
       tableConfigApplying: { value: false }, taskDialogVisible: { value: false },
       mappingDraft: { value: [{ source_key: 'name', target_field_id: 'A-field' }] },
       writeMode: { value: 'append' }, tableFieldOptions: { value: [{ id: 'A-field', name: 'A列', type: 1 }] },
@@ -1195,7 +1208,7 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
     autosave();
     assert.equal(pending.length, 0); // 未成功读取。
     bindings.tableConfigsLoaded.value = true;
-    bindings.loadedTableConfigs.value.add('A');
+    bindings.mainOutputTableId.value = 'A';
     bindings.tableConfigApplying.value = true;
     autosave();
     assert.equal(pending.length, 0); // 正在回填，不把读取当用户编辑。
@@ -1209,7 +1222,6 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
     autosave();
     assert.equal(pending.length, 1); // B 的草稿尚未完成加载，不能写回 A。
     bindings.mainOutputTableId.value = 'B';
-    bindings.loadedTableConfigs.value.add('B');
     autosave();
     bindings.taskDialogVisible.value = true;
     autosave();
@@ -1227,7 +1239,7 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
     const bindings = {
       formData: { value: { targetType: 'existing', targetTableId: 'B', writeMode: 'upsert' } },
       mainOutputTableId: { value: '' }, mappingDraft: { value: [] }, writeMode: { value: 'upsert' },
-      tableConfigsLoaded: { value: true }, loadedTableConfigs: { value: new Set(['A', 'B']) },
+      tableConfigsLoaded: { value: true },
       persistTableOutputConfig: () => assert.fail('来源不明确的草稿不能提交'),
       FIELD_CONFIG: [], PROFILE_FIELD_MAPPING: [],
     };
@@ -1240,24 +1252,18 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
 
 for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
   test(`${page}：取消任务弹窗不重载或清空主页面草稿`, async () => {
-    const source = parse(fs.readFileSync(new URL(`../src/components/${page}.vue`, import.meta.url), 'utf8')).descriptor.scriptSetup.content;
-    const watcher = parseJS(source, { sourceType: 'module' }).program.body.find(node =>
-      node.type === 'ExpressionStatement' && node.expression.callee?.name === 'watch'
-      && source.slice(node.expression.arguments[0].start, node.expression.arguments[0].end).includes('taskDialogVisible.value'));
     const main = [{ source_key: 'name', target_field_id: 'A-field' }];
-    let close;
     const bindings = {
-      watch: (_source, callback) => { close = callback; }, taskDialogVisible: { value: true },
+      taskDialogVisible: { value: true },
       taskOutputLoading: { value: false }, taskOutputError: { value: '' }, taskOutputTableId: { value: '' }, taskConfigReadId: { value: 0 }, fieldReadRequests: new WeakMap(),
-      taskDialogForm: { value: { targetTableId: 'B' } }, taskDialogMode: { value: 'edit' }, editingTaskId: { value: 'task' },
+      taskDialogForm: { value: { targetTableId: 'B' } }, editingTaskId: { value: 'task' },
       taskMappingDraft: { value: [] }, taskTableFieldOptions: { value: [] }, taskMappingExpanded: { value: true },
       formData: { value: { targetType: 'existing', targetTableId: 'A', writeMode: 'append' } },
       mappingDraft: { value: main }, tableFieldOptions: { value: [{ id: 'A-field' }] },
       getDefaultTaskDialogForm: () => ({}),
       applyTableConfig: () => assert.fail('关闭弹窗不应回填、覆盖主页面草稿'),
     };
-    new Function(...Object.keys(bindings), source.slice(watcher.start, watcher.end))(...Object.values(bindings));
-    await close(false);
+    await taskDialogCloseHandler(page, bindings)(false);
     assert.deepEqual(bindings.mappingDraft.value, main);
     assert.deepEqual(bindings.tableFieldOptions.value, [{ id: 'A-field' }]);
     assert.equal(bindings.formData.value.writeMode, 'append');
@@ -1294,7 +1300,7 @@ for (const target of ['main', 'task']) {
       const draft = { value: [] }, owner = { value: '' };
       const bindings = {
         mainConfigReadId: { value: 0 }, taskConfigReadId: { value: 0 },
-        mainOutputTableId: owner, loadedTableConfigs: { value: new Set() },
+        mainOutputTableId: owner,
         tableConfigLoading: { value: false }, tableConfigApplying: { value: false },
         tableOutputConfigs: { value: {} }, writeMode: { value: 'upsert' }, mappingDraft: draft,
         taskDialogForm: { value: { targetTableId: 'A' } }, taskMappingDraft: draft,
@@ -1361,54 +1367,48 @@ function taskDialogCloseHandler(page, bindings) {
     node.type === 'ExpressionStatement' && node.expression.callee?.name === 'watch'
     && source.slice(node.expression.arguments[0].start, node.expression.arguments[0].end).includes('taskDialogVisible.value'));
   const callback = watcher.expression.arguments[1];
-  bindings = { executionResult: useTaskExecutionResult(), latestExecutionResult: { value: null }, buildTaskExecutionResult, ...bindings };
+  bindings = { taskFieldOptions: { value: [] }, taskFieldListLoading: { value: false }, executionResult: useTaskExecutionResult(), latestExecutionResult: { value: null }, buildTaskExecutionResult, ...bindings };
   return new Function(...Object.keys(bindings), `return (${source.slice(callback.start, callback.end)});`)(...Object.values(bindings));
 }
 
 for (const page of ['BloggerInfoFetch', 'VideoDataFetch', 'ProfileFetch']) {
-  for (const reset of ['close', 'initialize']) {
-    test(`${page}：${reset}后旧弹窗字段和配置读取不污染新草稿`, async () => {
-      let finishFields;
-      const bindings = {
-        taskOutputLoading: { value: false }, taskOutputError: { value: '' }, taskOutputTableId: { value: '' }, taskConfigReadId: { value: 0 }, fieldReadRequests: new WeakMap(),
-        taskDialogForm: { value: { targetType: 'existing', targetTableId: 'A' } },
-        taskMappingDraft: { value: [] }, taskTableFieldOptions: { value: [] }, taskMappingExpanded: { value: true },
-        taskDialogMode: { value: 'edit' }, editingTaskId: { value: 'old' },
-        tableConfigApplying: { value: false }, tableConfigSaveStatus: { value: '' },
-        tableConfigsLoaded: { value: true }, loadedTableConfigs: { value: new Set() },
-        formData: { value: { mode: 'manual', targetType: 'existing', targetTableId: 'B', writeMode: 'upsert' } },
-        writeMode: { value: 'upsert' }, mappingDraft: { value: [{ source_key: 'name', target_field_id: 'B-field' }] },
-        tableFieldOptions: { value: [{ id: 'B-field' }] }, selectedFieldKeys: { value: [] },
-        getDefaultTaskDialogForm: () => ({}), cloneInputFilter: () => null,
-        normalizeTargetType: value => value, ensureOption() {},
-        tableOptions: { value: [] }, table_options: { value: [] }, getTableNameById: async id => id,
-        props: { api_key: 'test' }, console: { error() {} }, ElNotification() {},
-        getTableConfig: () => ({ write_mode: 'append', field_mappings: [{ source_key: 'name', target_field_id: 'A-field' }] }),
-        request: () => assert.fail('失效的读取不应继续请求配置'),
-        bitable: { base: { getTableById: async () => ({ getFieldMetaList: () => new Promise(resolve => { finishFields = resolve; }) }) } },
-      };
-      const fieldLoader = page === 'BloggerInfoFetch' ? 'getTableFields' : 'loadTargetFieldOptions';
-      bindings[fieldLoader] = pageHandler(page, fieldLoader, bindings);
-      const loader = page === 'BloggerInfoFetch' ? 'applyTaskTableOutputConfig' : page === 'VideoDataFetch' ? 'loadTaskTableOutputConfig' : 'applyTaskTableConfig';
-      const pending = pageHandler(page, loader, bindings)('A');
-      await new Promise(resolve => setImmediate(resolve));
-      if (reset === 'close') {
-        await taskDialogCloseHandler(page, bindings)(false);
-        // 新弹窗草稿；不再发起读取，以验证关闭本身已经取消旧读取。
-        bindings.taskDialogForm.value = { targetType: 'existing', targetTableId: 'B', writeMode: 'upsert', fieldMappings: [{ target_field_id: 'B-field' }] };
-        bindings.taskMappingDraft.value = [{ target_field_id: 'B-field' }];
-        bindings.taskTableFieldOptions.value = [{ id: 'B-field' }];
-      } else {
-        await pageHandler(page, 'copyCurrentFormToTaskDialog', bindings)();
-      }
-      finishFields([{ id: 'A-field' }]); await pending;
-      assert.equal(bindings.taskDialogForm.value.targetTableId, 'B');
-      assert.equal(bindings.taskDialogForm.value.writeMode, 'upsert');
-      assert.equal(bindings.taskTableFieldOptions.value[0].id, 'B-field');
-      const mappings = page === 'VideoDataFetch' ? bindings.taskDialogForm.value.fieldMappings : bindings.taskMappingDraft.value;
-      assert.equal(mappings[0].target_field_id, 'B-field');
-    });
-  }
+  test(`${page}：关闭后旧弹窗字段和配置读取不污染新草稿`, async () => {
+    let finishFields;
+    const bindings = {
+      taskOutputLoading: { value: false }, taskOutputError: { value: '' }, taskOutputTableId: { value: '' }, taskConfigReadId: { value: 0 }, fieldReadRequests: new WeakMap(),
+      taskDialogForm: { value: { targetType: 'existing', targetTableId: 'A' } },
+      taskMappingDraft: { value: [] }, taskTableFieldOptions: { value: [] }, taskMappingExpanded: { value: true },
+      editingTaskId: { value: 'old' },
+      tableConfigApplying: { value: false }, tableConfigSaveStatus: { value: '' },
+      tableConfigsLoaded: { value: true },
+      formData: { value: { mode: 'manual', targetType: 'existing', targetTableId: 'B', writeMode: 'upsert' } },
+      writeMode: { value: 'upsert' }, mappingDraft: { value: [{ source_key: 'name', target_field_id: 'B-field' }] },
+      tableFieldOptions: { value: [{ id: 'B-field' }] }, selectedFieldKeys: { value: [] },
+      getDefaultTaskDialogForm: () => ({}), cloneInputFilter: () => null,
+      normalizeTargetType: value => value, ensureOption() {},
+      tableOptions: { value: [] }, table_options: { value: [] }, getTableNameById: async id => id,
+      props: { api_key: 'test' }, console: { error() {} }, ElNotification() {},
+      getTableConfig: () => ({ write_mode: 'append', field_mappings: [{ source_key: 'name', target_field_id: 'A-field' }] }),
+      request: () => assert.fail('失效的读取不应继续请求配置'),
+      bitable: { base: { getTableById: async () => ({ getFieldMetaList: () => new Promise(resolve => { finishFields = resolve; }) }) } },
+    };
+    const fieldLoader = page === 'BloggerInfoFetch' ? 'getTableFields' : 'loadTargetFieldOptions';
+    bindings[fieldLoader] = pageHandler(page, fieldLoader, bindings);
+    const loader = page === 'BloggerInfoFetch' ? 'applyTaskTableOutputConfig' : page === 'VideoDataFetch' ? 'loadTaskTableOutputConfig' : 'applyTaskTableConfig';
+    const pending = pageHandler(page, loader, bindings)('A');
+    await new Promise(resolve => setImmediate(resolve));
+    await taskDialogCloseHandler(page, bindings)(false);
+    // 新弹窗草稿；不再发起读取，以验证关闭本身已经取消旧读取。
+    bindings.taskDialogForm.value = { targetType: 'existing', targetTableId: 'B', writeMode: 'upsert', fieldMappings: [{ target_field_id: 'B-field' }] };
+    bindings.taskMappingDraft.value = [{ target_field_id: 'B-field' }];
+    bindings.taskTableFieldOptions.value = [{ id: 'B-field' }];
+    finishFields([{ id: 'A-field' }]); await pending;
+    assert.equal(bindings.taskDialogForm.value.targetTableId, 'B');
+    assert.equal(bindings.taskDialogForm.value.writeMode, 'upsert');
+    assert.equal(bindings.taskTableFieldOptions.value[0].id, 'B-field');
+    const mappings = page === 'VideoDataFetch' ? bindings.taskDialogForm.value.fieldMappings : bindings.taskMappingDraft.value;
+    assert.equal(mappings[0].target_field_id, 'B-field');
+  });
 }
 
 for (const fail of [false, true]) {
@@ -1417,9 +1417,9 @@ for (const fail of [false, true]) {
     const notifications = [];
     const bindings = {
       taskOutputLoading: { value: false }, taskOutputError: { value: '' }, taskOutputTableId: { value: '' }, taskConfigReadId: { value: 0 }, fieldReadRequests: new WeakMap(),
-      loadedTableConfigs: { value: new Set() }, taskDialogForm: { value: { targetTableId: 'A' } },
+      taskDialogForm: { value: { targetTableId: 'A' } },
       taskMappingDraft: { value: [] }, taskTableFieldOptions: { value: [] },
-      taskDialogMode: { value: 'edit' }, editingTaskId: { value: 'old' },
+      editingTaskId: { value: 'old' },
       getDefaultTaskDialogForm: () => ({}), getTableFields: async () => {}, props: { api_key: 'test' },
       bitable: { base: { getSelection: async () => ({ baseId: 'base' }) } },
       request: () => new Promise((resolve, reject) => { resolveRequest = resolve; rejectRequest = reject; }),
@@ -1457,14 +1457,27 @@ for (const state of ['未就绪']) {
   });
 }
 
-test('VideoDataFetch：任务目标归属仅在字段和配置成功加载后更新', async () => {
+// 调用真实字段读取函数，只控制 SDK 返回时机和失败原因。
+function mockTaskFieldRead(page, bindings) {
   let finish;
+  const loader = page === 'BloggerInfoFetch' ? 'getTableFields' : 'loadTargetFieldOptions';
+  const base = bindings.bitable?.base || {};
+  base.getTableById = () => new Promise((resolve, reject) => {
+    finish = success => success
+      ? resolve({ getFieldMetaList: async () => [] })
+      : reject(new Error('目标表无权限'));
+  });
+  bindings[loader] = pageHandler(page, loader, { ...bindings, bitable: { base } });
+  return success => finish(success);
+}
+
+test('VideoDataFetch：任务目标归属仅在字段和配置成功加载后更新', async () => {
   const owner = { value: 'A' };
   const bindings = {
     taskOutputTableId: owner, taskDialogForm: { value: {} }, tableConfigsLoaded: { value: true },
-    loadTargetFieldOptions: () => new Promise(resolve => { finish = resolve; }),
     getTableConfig: () => ({ field_mappings: [] }),
   };
+  const finish = mockTaskFieldRead('VideoDataFetch', bindings);
   const load = pageHandler('VideoDataFetch', 'loadTaskTableOutputConfig', bindings);
   const failed = load('B');
   assert.equal(owner.value, '');
@@ -1492,29 +1505,35 @@ test('VideoDataFetch：任务配置就绪状态按草稿所属表判断，新建
   assert.equal(ready.value, true);
 });
 
-test('VideoDataFetch：表配置提交入口拒绝把旧表草稿写入新表', async () => {
-  const save = pageHandler('VideoDataFetch', 'saveTableOutputConfig', {
-    taskDialogVisible: { value: true }, taskOutputTableId: { value: 'A' },
-    persistTableOutputConfig: () => assert.fail('不得写入不属于当前表的草稿'),
-  });
-  await assert.rejects(save({ targetType: 'existing', targetTableId: 'B', fieldMappings: [] }), /输出表配置尚未加载完成/);
-});
+for (const page of ['VideoDataFetch', 'ProfileFetch', 'BloggerInfoFetch']) {
+  for (const inDialog of [true, false]) {
+    test(`${page}：${inDialog ? '弹窗' : '主页面'}拒绝把旧表草稿写入新表`, async () => {
+      const save = pageHandler(page, 'saveTableOutputConfig', {
+        taskDialogVisible: { value: inDialog },
+        taskOutputTableId: { value: inDialog ? 'A' : 'B' }, mainOutputTableId: { value: inDialog ? 'B' : 'A' },
+        tableConfigsLoaded: { value: true },
+        tableOutputConfigs: { value: {} }, FIELD_CONFIG: [], PROFILE_FIELD_MAPPING: [],
+        persistTableOutputConfig: () => assert.fail('不得写入错误的表'),
+      });
+      await assert.rejects(save({ targetType: 'existing', targetTableId: 'B', writeMode: 'append', fieldMappings: [] }), /输出表配置尚未加载完成/);
+    });
+  }
+}
 
 for (const page of ['BloggerInfoFetch', 'ProfileFetch']) {
   test(`${page}：任务配置加载失败不开放保存，重选成功后恢复`, async () => {
-    let finish;
     const owner = { value: 'A' };
     const bindings = {
       taskOutputTableId: owner, taskDialogForm: { value: { targetType: 'existing', targetTableId: 'B' } },
       taskMappingDraft: { value: [] }, tableConfigsLoaded: { value: true },
-      loadedTableConfigs: { value: new Set() }, tableConfigSaveStatus: { value: '' },
+      tableConfigSaveStatus: { value: '' },
       normalizeTargetType: value => value, props: { api_key: 'test' },
       getTableConfig: () => ({ field_mappings: [] }),
       bitable: { base: { getSelection: async () => ({ baseId: 'base' }) } },
       request: async () => ({ data: { sta: 0, data: [] } }),
       TABLE_CONFIGS_API_PATH: '/test', TASK_PLUGIN_TYPE: 'test',
     };
-    bindings[page === 'BloggerInfoFetch' ? 'getTableFields' : 'loadTargetFieldOptions'] = () => new Promise(resolve => { finish = resolve; });
+    const finish = mockTaskFieldRead(page, bindings);
     const load = pageHandler(page, page === 'BloggerInfoFetch' ? 'applyTaskTableOutputConfig' : 'applyTaskTableConfig', bindings);
     const failed = load('B');
     assert.equal(owner.value, ''); finish(false); await failed;
@@ -1534,14 +1553,6 @@ for (const page of ['BloggerInfoFetch', 'ProfileFetch']) {
       ElNotification: value => notices.push(value), console: { error() {} },
     })();
     assert.match(notices[0]?.message || '', /输出表配置尚未加载完成/);
-  });
-
-  test(`${page}：保存表配置拒绝草稿与目标表不一致`, async () => {
-    const save = pageHandler(page, 'saveTableOutputConfig', {
-      taskDialogVisible: { value: true }, taskOutputTableId: { value: 'A' },
-      persistTableOutputConfig: () => assert.fail('不得写入错误的表'),
-    });
-    await assert.rejects(save({ targetType: 'existing', targetTableId: 'B', fieldMappings: [] }), /输出表配置尚未加载完成/);
   });
 }
 
@@ -1568,25 +1579,24 @@ for (const page of ['BloggerInfoFetch', 'ProfileFetch']) {
 
 for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
   test(`${page}：局部提示区分加载、失败与重试成功，保留失败前草稿`, async () => {
-    let finish;
     const loading = { value: false }, error = { value: '' };
     const draft = [{ source_key: 'name', target_field_id: 'old' }];
     const bindings = {
       taskOutputLoading: loading, taskOutputError: error, taskOutputTableId: { value: '' },
       taskDialogForm: { value: { targetType: 'existing', targetTableId: 'B', fieldMappings: draft } }, taskMappingDraft: { value: draft },
-      tableConfigsLoaded: { value: true }, loadedTableConfigs: { value: new Set() }, tableConfigSaveStatus: { value: '' },
+      tableConfigsLoaded: { value: true }, tableConfigSaveStatus: { value: '' },
       normalizeTargetType: x => x, props: { api_key: 'test' },
       getTableConfig: () => ({ field_mappings: [] }),
       bitable: { base: { getSelection: async () => ({ baseId: 'base' }) } },
       request: async () => ({ data: { sta: 0, data: [] } }), TABLE_CONFIGS_API_PATH: '/test', TASK_PLUGIN_TYPE: 'test',
       console: { error() {} }, ElNotification() {},
     };
-    bindings[page === 'BloggerInfoFetch' ? 'getTableFields' : 'loadTargetFieldOptions'] = () => new Promise(resolve => { finish = resolve; });
+    const finish = mockTaskFieldRead(page, bindings);
     const load = pageHandler(page, page === 'BloggerInfoFetch' ? 'applyTaskTableOutputConfig' : page === 'ProfileFetch' ? 'applyTaskTableConfig' : 'loadTaskTableOutputConfig', bindings);
     const failed = load('B');
     assert.equal(loading.value, true); assert.equal(error.value, '');
     finish(false); await failed;
-    assert.equal(loading.value, false); assert.ok(error.value);
+    assert.equal(loading.value, false); assert.equal(error.value, '目标表无权限');
     assert.deepEqual(page === 'VideoDataFetch' ? bindings.taskDialogForm.value.fieldMappings : bindings.taskMappingDraft.value, draft);
     const retry = load('B');
     assert.equal(loading.value, true); assert.equal(error.value, '');
@@ -1603,18 +1613,18 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
     const bindings = {
       taskOutputLoading: loading, taskOutputError: error,
       taskDialogForm: { value: { targetType: 'existing' } }, taskMappingDraft: { value: [] },
-      tableConfigsLoaded: { value: true }, loadedTableConfigs: { value: new Set() },
+      tableConfigsLoaded: { value: true },
       normalizeTargetType: x => x, props: { api_key: 'test' },
       getTableConfig: () => ({ field_mappings: [] }),
       bitable: { base: { getSelection: async () => ({ baseId: 'base' }) } },
       request: async () => ({ data: { sta: 0, data: [] } }), TABLE_CONFIGS_API_PATH: '/test', TASK_PLUGIN_TYPE: 'test',
     };
-    bindings[page === 'BloggerInfoFetch' ? 'getTableFields' : 'loadTargetFieldOptions'] = id => new Promise(resolve => { pending[id] = resolve; });
+    bindings[page === 'BloggerInfoFetch' ? 'getTableFields' : 'loadTargetFieldOptions'] = id => new Promise((resolve, reject) => { pending[id] = { resolve, reject }; });
     const load = pageHandler(page, page === 'BloggerInfoFetch' ? 'applyTaskTableOutputConfig' : page === 'ProfileFetch' ? 'applyTaskTableConfig' : 'loadTaskTableOutputConfig', bindings);
     const a = load('A'), b = load('B');
-    pending.A(false); await a;
+    pending.A.reject(new Error('旧表读取失败')); await a;
     assert.equal(loading.value, true); assert.equal(error.value, '');
-    pending.B(true); await b;
+    pending.B.resolve(true); await b;
     assert.equal(loading.value, false); assert.equal(error.value, '');
   });
 }
@@ -1629,9 +1639,9 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
         taskConfigReadId: ref(0), taskOutputTableId: ref(''), taskOutputLoading: ref(false), taskOutputError: ref(''),
         fieldReadRequests: new WeakMap(), taskTableFieldOptions: ref([]), taskMappingDraft: ref([]), taskMappingExpanded: ref(false),
         tableOptions: ref([]), table_options: ref([]), fieldOptions: ref([]),
-        taskDialogVisible: ref(false), taskDialogForm: ref({}), taskDialogMode: ref(''), editingTaskId: ref(null),
-        tableConfigsLoaded: ref(true), loadedTableConfigs: ref(new Set()),
-        getDefaultTaskDialogForm: () => ({}), normalizeRepeatType: x => x, normalizeTargetType: x => x,
+        taskDialogVisible: ref(false), taskDialogForm: ref({}), editingTaskId: ref(null),
+        tableConfigsLoaded: ref(true),
+        getDefaultTaskDialogForm: () => ({ outputOptions: [] }), getEditTaskForm, normalizeTargetType: x => x,
         parseWorkFetchRange: x => x, cloneInputFilter: x => x, getDefaultSelectedFieldKeys: () => [], PROFILE_FIELD_MAPPING: [],
         ensureOption: (options, item) => { if (item.id) options.value.push(item); },
         loadTableOptions: () => new Promise(resolve => { finishTables = resolve; }),
@@ -1676,14 +1686,14 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
     const form = { targetType: 'existing', targetTableId: 'A', writeMode: 'append', fieldMappings: [{ source_key: 'name', target_field_id: 'A-field' }] };
     const bindings = {
       taskDialogLoading: { value: false }, taskDialogVisible: { value: true }, taskOutputConfigReady: { value: true },
-      taskDialogForm: { value: form }, taskDialogMode: { value: 'edit' }, editingTaskId: { value: 'task-A' },
+      taskDialogForm: { value: form }, editingTaskId: { value: 'task-A' }, taskOutputTableId: { value: 'A' },
       taskMappingDraft: { value: form.fieldMappings }, mappingDraft: { value: [] },
       taskTableFieldOptions: { value: [{ id: 'A-field', name: 'A' }] }, tableFieldOptions: { value: [] },
       validateConfiguredInputFilter: () => new Promise(resolve => { finishValidation = resolve; }),
       buildTaskPayload: async (_filter, config) => ({ name: 'task', target: config?.targetTableId }),
       saveTableOutputConfig: config => { mappings.push(config); return new Promise(resolve => { finishMapping = resolve; }); },
       request: async config => { calls.push(config); return { data: { sta: 0 } }; },
-      normalizeTargetType: x => x, props: { api_key: 'test' }, TASK_API_PATH: '/tasks',
+      normalizeTargetType: x => x, props: { api_key: 'test' },
       getDefaultTaskDialogForm: () => ({}), loadTaskList: async () => {}, ElNotification() {}, console: { error() {} },
     };
     const save = pageHandler(page, 'saveTask', bindings);
@@ -1698,7 +1708,7 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
     bindings.editingTaskId.value = null;
     finishMapping(true); await pending; await duplicate;
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, '/tasks/task-A');
+    assert.equal(calls[0].url, '/socialdatax/api/v1/feishu/schedule/tasks/task-A');
     assert.equal(calls[0].method, 'put');
     assert.equal(calls[0].data.target, 'A');
     assert.equal(bindings.taskDialogLoading.value, false);
@@ -1714,7 +1724,7 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
       taskDialogLoading: loading, taskDialogVisible: dialog, taskDialogForm: taskForm,
       editingTaskId: { value: 'task-A' }, normalizeTargetType: x => x,
       validateConfiguredInputFilter: async () => null, buildTaskPayload: async () => ({}),
-      request: async () => { throw new Error('保存失败'); }, props: { api_key: 'test' }, TASK_API_PATH: '/tasks',
+      request: async () => { throw new Error('保存失败'); }, props: { api_key: 'test' },
       ElNotification: value => notices.push(value), console: { error() {} },
     })();
     assert.equal(loading.value, false);
@@ -1729,7 +1739,7 @@ for (const page of ['VideoDataFetch', 'BloggerInfoFetch', 'ProfileFetch']) {
     const copy = JSON.parse(JSON.stringify(original));
     const table = { id: 'saved-source' };
     const validate = pageHandler(page, 'validateConfiguredInputFilter', {
-      taskDialogForm: { value: original }, taskDialogVisible: { value: true }, taskDialogMode: { value: 'edit' },
+      taskDialogForm: { value: original }, taskDialogVisible: { value: true },
       taskInputFilterEditor: { value: { validate: async (actual, filter) => {
         assert.equal(actual, table); assert.deepEqual(filter, copy.inputFilter); return filter;
       } } },
@@ -1821,28 +1831,31 @@ test('作品详情共用源表读取后保留无链接的原始值及对应行�
   ]);
 });
 
-for (const inDialog of [false, true]) {
-  test(`BloggerInfoFetch当前表定时保存：${inDialog ? '弹窗' : '主页面'}准备期间活动表变化，不将原映射保存给新表`, async () => {
-    const notices = [];
-    let finish;
-    const bindings = {
-      taskDialogLoading: { value: false }, taskDialogVisible: { value: inDialog },
-      taskDialogForm: { value: { targetType: 'current' } },
-      mainOutputTableId: { value: 'A' }, taskOutputTableId: { value: 'A' },
-      mappingDraft: { value: [{ source_key: 'name', target_field_id: 'A-name' }] },
-      taskMappingDraft: { value: [{ source_key: 'name', target_field_id: 'A-name' }] },
-      validateConfiguredInputFilter: async () => null,
-      buildTaskPayload: () => new Promise(resolve => { finish = resolve; }),
-      saveTableOutputConfig: () => assert.fail('不能将原表映射保存到新来源表'),
-      request: () => assert.fail('不能创建来源表与映射不匹配的任务'),
-      ElMessage: x => notices.push(x), console: { error() {} },
-    };
-    const save = pageHandler('BloggerInfoFetch', 'saveTask', bindings)();
-    await new Promise(setImmediate);
-    bindings.mainOutputTableId.value = 'B'; bindings.taskOutputTableId.value = 'B';
-    finish({ snapshot: { resolved_target_table_id: 'B' } });
-    await save;
-    assert.match(notices[0].message, /来源表已变化/);
-    assert.equal(bindings.taskDialogLoading.value, false);
-  });
+for (const page of ['BloggerInfoFetch', 'VideoDataFetch']) {
+  for (const inDialog of [false, true]) {
+    test(`${page}当前表定时保存：${inDialog ? '弹窗' : '主页面'}准备期间活动表变化，不将原映射保存给新表`, async () => {
+      const notices = [];
+      let finish;
+      const bindings = {
+        taskDialogLoading: { value: false }, taskDialogVisible: { value: inDialog },
+        formData: { value: { targetType: 'current' } },
+        taskDialogForm: { value: { targetType: 'current', fieldMappings: [{ source_key: 'name', target_field_id: 'A-name' }] } },
+        mainOutputTableId: { value: 'A' }, taskOutputTableId: { value: 'A' },
+        mappingDraft: { value: [{ source_key: 'name', target_field_id: 'A-name' }] },
+        taskMappingDraft: { value: [{ source_key: 'name', target_field_id: 'A-name' }] },
+        validateConfiguredInputFilter: async () => null,
+        buildTaskPayload: () => new Promise(resolve => { finish = resolve; }),
+        saveTableOutputConfig: () => assert.fail('不能将原表映射保存到新来源表'),
+        request: () => assert.fail('不能创建来源表与映射不匹配的任务'),
+        ElMessage: x => notices.push(x), console: { error() {} },
+      };
+      const save = pageHandler(page, 'saveTask', bindings)();
+      await new Promise(setImmediate);
+      bindings.mainOutputTableId.value = 'B'; bindings.taskOutputTableId.value = 'B';
+      finish({ snapshot: { resolved_target_table_id: 'B' } });
+      await save;
+      assert.match(notices[0].message, /来源表已变化/);
+      assert.equal(bindings.taskDialogLoading.value, false);
+    });
+  }
 }

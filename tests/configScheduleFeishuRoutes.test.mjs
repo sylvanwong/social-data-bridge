@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { parse } from '@vue/compiler-sfc';
 import { parse as parseJS } from '@babel/parser';
-import { loadRequestModule } from './helpers/requestService.mjs';
+import { loadRequestModule, loadScheduleTaskListModule } from './helpers/requestService.mjs';
 
 const pages = [
   ['BloggerInfoFetch', 3], ['BloggerSearch', 2], ['CommentFetch', 2], ['HotListFetch', 2],
@@ -28,7 +28,7 @@ function readSource(page) {
     if (!node || typeof node !== 'object') return;
     if (node.type === 'CallExpression' && ['request', 'feishuRequest'].includes(node.callee.name)) {
       const url = node.arguments[0]?.properties?.find(property => property.key.name === 'url')?.value;
-      if (url && /TABLE_CONFIGS?_API_PATH|TASK_API_PATH/.test(source.slice(url.start, url.end))) calls.push(node);
+      if (url && /TABLE_CONFIGS?_API_PATH/.test(source.slice(url.start, url.end))) calls.push(node);
     }
     for (const value of Object.values(node)) {
       if (Array.isArray(value)) value.forEach(visit);
@@ -36,7 +36,7 @@ function readSource(page) {
     }
   };
   visit(statements);
-  return { source, declarations, calls };
+  return { source, declarations, configCalls: calls };
 }
 
 function fixture(page, env) {
@@ -54,17 +54,21 @@ function fixture(page, env) {
     baseId: 'base', selection: { baseId: 'base' }, getBaseId: async () => 'base',
     pluginType: 'video_copy_summary', payload, taskId: null,
     task: { id: 'legacy-task-id', apiBaseUrl: 'https://old-task.example', apiPathPrefix: '/social/api' }, nextEnabled: false,
-    taskList: { value: [] }, taskListLoading: { value: false },
+    confirm: () => true,
     bitable: { base: { getSelection: async () => ({ baseId: 'base' }) } },
     ElMessage: notice => notices.push(notice), console: { error() {} },
   };
   const evaluate = node => new Function(...Object.keys(bindings), `return (${ast.source.slice(node.start, node.end)});`)(...Object.values(bindings));
   for (const name of [
-    'TASK_PLUGIN_TYPE', 'TABLE_CONFIG_API_PATH', 'TABLE_CONFIGS_API_PATH', 'TASK_API_PATH',
-    'parseTaskList', 'pendingTaskRequests', 'excludeTaskFromPendingRequests',
+    'TASK_PLUGIN_TYPE', 'TABLE_CONFIG_API_PATH', 'TABLE_CONFIGS_API_PATH',
   ]) {
     const node = ast.declarations.find(node => node.id.name === name)?.init;
     if (node) bindings[name] = evaluate(node);
+  }
+  const list = ast.declarations.find(node => node.init?.callee?.name === 'useScheduleTaskList');
+  if (list) {
+    bindings.useScheduleTaskList = loadScheduleTaskListModule(bindings);
+    Object.assign(bindings, evaluate(list.init));
   }
   const invoke = node => new Function(...Object.keys(bindings), `return (async () => (${ast.source.slice(node.start, node.end)}))();`)(...Object.values(bindings));
   const holdReply = () => {
@@ -85,7 +89,7 @@ for (const [page, count] of [...pages, ['useToolOutputConfig', 1]]) {
     test(`${page} ${label}所有输出配置请求统一新来源且保留原三元键和映射`, async () => {
       const f = fixture(page, env);
       const readers = f.calls;
-      const nodes = readSource(page).calls.filter(node => /TABLE_CONFIG/.test(f.source.slice(node.start, node.end)));
+      const nodes = f.configCalls;
       assert.equal(nodes.length, count, '覆盖所有主页面、任务弹窗及共享配置调用点');
       for (const node of nodes) await f.invoke(node);
       assert.equal(readers.length, count);
@@ -109,25 +113,22 @@ for (const page of ['ProfileFetch', 'BloggerInfoFetch', 'VideoDataFetch']) {
   for (const [label, env, base] of environments) {
     test(`${page} ${label}定时任务CRUD/toggle管理历史任务也统一新来源`, async () => {
       const f = fixture(page, env);
-      const nodes = readSource(page).calls.filter(node => /TASK_API_PATH/.test(f.source.slice(node.start, node.end)));
-      assert.equal(nodes.length, 4);
-      await f.invoke(nodes[0]);
-      await f.invoke(nodes[1]);
-      f.bindings.taskId = 'legacy-task-id';
-      await f.invoke(nodes[1]);
-      await f.invoke(nodes[2]);
-      await f.invoke(nodes[3]);
-      assert.deepEqual(f.calls.map(call => call.method), ['get', 'post', 'put', 'delete', 'post']);
+      const { task, loadTaskList, saveScheduleTask, toggleTaskStatus, deleteTask } = f.bindings;
+      await loadTaskList();
+      await saveScheduleTask(null, f.payload);
+      await saveScheduleTask(task.id, f.payload);
+      await toggleTaskStatus({ ...task, enabled: true });
+      await deleteTask(task, '历史任务');
+      const path = '/socialdatax/api/v1/feishu/schedule/tasks';
+      assert.deepEqual(f.calls.map(call => call.method), ['get', 'post', 'put', 'post', 'delete', 'get']);
       assert.deepEqual(f.calls.map(call => call.url), [
-        '/socialdatax/api/v1/feishu/schedule/tasks', '/socialdatax/api/v1/feishu/schedule/tasks',
-        '/socialdatax/api/v1/feishu/schedule/tasks/legacy-task-id', '/socialdatax/api/v1/feishu/schedule/tasks/legacy-task-id',
-        '/socialdatax/api/v1/feishu/schedule/tasks/legacy-task-id/toggle',
+        path, path, path + '/legacy-task-id', path + '/legacy-task-id/toggle', path + '/legacy-task-id', path,
       ]);
       assert.ok(f.calls.every(call => call.baseURL === base && call.headers.authorization === 'Bearer test-only'));
       assert.deepEqual(f.calls[0].params, { plugin_type: f.bindings.TASK_PLUGIN_TYPE, base_id: 'base', version: 'test-version' });
       for (const call of f.calls.slice(1, 3)) assert.deepEqual(call.data, { ...f.payload, version: 'test-version' });
-      assert.deepEqual(f.calls[3].data, { version: 'test-version' });
-      assert.deepEqual(f.calls[4].data, { enabled: false, version: 'test-version' });
+      assert.deepEqual(f.calls[4].data, { version: 'test-version' });
+      assert.deepEqual(f.calls[3].data, { enabled: false, version: 'test-version' });
     });
   }
 
@@ -136,7 +137,7 @@ for (const page of ['ProfileFetch', 'BloggerInfoFetch', 'VideoDataFetch']) {
     const rows = [{ id: 'legacy-task-id', enabled: false, snapshot: { title: '历史任务' } },
       { id: 'new-task-id', enabled: true, executor: 'social_service', snapshot: { title: '新任务' } }];
     f.setReply({ sta: 0, data: { list: rows } });
-    const load = f.evaluate(f.declarations.find(node => node.id.name === 'loadTaskList').init);
+    const load = f.bindings.loadTaskList;
     await load();
     assert.equal(f.calls[0].baseURL, 'https://api.socialdatax.com');
     assert.deepEqual(f.bindings.taskList.value, rows);
@@ -153,7 +154,7 @@ for (const page of ['ProfileFetch', 'BloggerInfoFetch', 'VideoDataFetch']) {
     const task = { id: 'deleted-task', enabled: true };
     const otherTask = { id: 'other-task', enabled: false };
     f.bindings.taskList.value = [task, otherTask];
-    const toggle = f.evaluate(f.declarations.find(node => node.id.name === 'toggleTaskStatus').init);
+    const toggle = f.bindings.toggleTaskStatus;
 
     f.setReply({ sta: -1, msg: '任务配置已更新，请刷新后重试', data: {} });
     await toggle(task);
@@ -173,8 +174,8 @@ for (const page of ['ProfileFetch', 'BloggerInfoFetch', 'VideoDataFetch']) {
     const task = { id: 'deleted-task', enabled: true };
     const otherTask = { id: 'other-task', enabled: false };
     f.bindings.taskList.value = [task, otherTask];
-    const load = f.evaluate(f.declarations.find(node => node.id.name === 'loadTaskList').init);
-    const toggle = f.evaluate(f.declarations.find(node => node.id.name === 'toggleTaskStatus').init);
+    const load = f.bindings.loadTaskList;
+    const toggle = f.bindings.toggleTaskStatus;
     const finishReads = [];
     let markReadsStarted;
     const readsStarted = new Promise(resolve => { markReadsStarted = resolve; });
@@ -200,38 +201,37 @@ for (const page of ['ProfileFetch', 'BloggerInfoFetch', 'VideoDataFetch']) {
     assert.deepEqual(f.calls.map(({ method }) => method), ['get', 'get', 'post']);
   });
 
-  test(`${page}任务移除后迟到的启停成功不弹提示`, async () => {
+  test(`${page}同一任务启停期间忽略重复操作，其他任务正常操作，失败可重试`, async () => {
     const f = fixture(page, environments[0][1]);
-    const task = { id: 'deleted-task', enabled: true };
-    const otherTask = { id: 'other-task', enabled: false };
-    f.bindings.taskList.value = [task, otherTask];
-    f.bindings.updateTaskInList = f.evaluate(f.declarations.find(node => node.id.name === 'updateTaskInList').init);
-    const toggle = f.evaluate(f.declarations.find(node => node.id.name === 'toggleTaskStatus').init);
+    const { taskList, toggleTaskStatus, deleteTask, isTaskBusy } = f.bindings;
+    const task = { id: 'first', enabled: true };
+    const other = { id: 'other', enabled: false };
+    taskList.value = [task, other];
     const first = f.holdReply();
-
-    const firstToggle = toggle(task);
+    const pending = toggleTaskStatus(task);
     await first.started;
-    f.setReply({ sta: -1, msg: '任务不存在', data: {} });
-    await toggle(task);
-    first.release({ sta: 0, msg: 'ok', data: { ...task, enabled: false } });
-    await firstToggle;
-    assert.deepEqual(f.bindings.taskList.value, [otherTask]);
-    assert.deepEqual(f.notices.map(({ type, message }) => [type, message]), [['error', '任务不存在']]);
-
-    const updatedOtherTask = { ...otherTask, enabled: true };
-    f.setReply({ sta: 0, msg: 'ok', data: updatedOtherTask });
-    await toggle(otherTask);
-    assert.deepEqual(f.bindings.taskList.value, [updatedOtherTask]);
-    assert.equal(f.notices.at(-1).type, 'success');
+    assert.equal(isTaskBusy(task), true);
+    f.setReply({ sta: 0, data: { ...other, enabled: true } });
+    await toggleTaskStatus({ ...task });
+    await deleteTask(task, '原任务');
+    await toggleTaskStatus(other);
+    assert.equal(f.calls.length, 2);
+    assert.equal(taskList.value[1].enabled, true);
+    first.release({ sta: -1, msg: '启停失败' });
+    await pending;
+    assert.equal(isTaskBusy(task), false);
+    assert.equal(taskList.value[0].enabled, true);
+    f.setReply({ sta: 0, data: { ...task, enabled: false } });
+    await toggleTaskStatus(task);
+    assert.equal(taskList.value[0].enabled, false);
   });
 
   test(`${page}列表读取失败不吞掉启停成功提示`, async () => {
     const f = fixture(page, environments[0][1]);
     const task = { id: 'existing-task', enabled: true };
     f.bindings.taskList.value = [task];
-    f.bindings.updateTaskInList = f.evaluate(f.declarations.find(node => node.id.name === 'updateTaskInList').init);
-    const toggle = f.evaluate(f.declarations.find(node => node.id.name === 'toggleTaskStatus').init);
-    const load = f.evaluate(f.declarations.find(node => node.id.name === 'loadTaskList').init);
+    const toggle = f.bindings.toggleTaskStatus;
+    const load = f.bindings.loadTaskList;
     const pending = f.holdReply();
 
     const change = toggle(task);
@@ -247,3 +247,54 @@ for (const page of ['ProfileFetch', 'BloggerInfoFetch', 'VideoDataFetch']) {
     ]);
   });
 }
+
+test('定时任务列表旧请求失败不清空新列表，也不提前结束新请求的加载', async () => {
+  const f = fixture('ProfileFetch', environments[0][1]);
+  const { loadTaskList, taskList, taskListLoading } = f.bindings;
+  const first = f.holdReply();
+  const old = loadTaskList();
+  await first.started;
+  const second = f.holdReply();
+  const next = loadTaskList();
+  await second.started;
+  first.release({ sta: -1, msg: '旧请求失败' });
+  await old;
+  assert.equal(taskListLoading.value, true);
+  const rows = [{ id: 'latest' }];
+  f.setReply({ sta: 0, data: { items: rows } });
+  await loadTaskList();
+  second.release({ sta: -1, msg: '旧请求失败' });
+  await next;
+  assert.deepEqual(taskList.value, rows);
+  assert.equal(taskListLoading.value, false);
+  assert.deepEqual(f.notices, []);
+});
+
+test('启停成功后迟到的列表不能覆盖新状态，其他任务正常刷新', async () => {
+  const f = fixture('ProfileFetch', environments[0][1]);
+  const { taskList, loadTaskList, toggleTaskStatus } = f.bindings;
+  const task = { id: 'first', enabled: true, schedule: { enabled: true, trigger_time: '08:00' } };
+  taskList.value = [task];
+  const delayed = f.holdReply();
+  const reading = loadTaskList();
+  await delayed.started;
+  f.setReply({ sta: 0, data: { task: { enabled: false } } });
+  await toggleTaskStatus(task);
+  delayed.release({ sta: 0, data: [task, { id: 'other' }] });
+  await reading;
+  assert.deepEqual(taskList.value, [
+    { id: 'first', enabled: false, schedule: { enabled: false, trigger_time: '08:00' } },
+    { id: 'other' },
+  ]);
+});
+
+test('正常新建、历史响应缺少下次执行时间和编辑已结束任务不误报', async () => {
+  const f = fixture('ProfileFetch', environments[0][1]);
+  for (const next_run_at of [123, undefined]) {
+    f.setReply({ sta: 0, data: { enabled: true, next_run_at } });
+    await f.bindings.saveScheduleTask(null, f.payload);
+  }
+  f.setReply({ sta: 0, data: { enabled: true, next_run_at: 0 } });
+  await f.bindings.saveScheduleTask('old', f.payload);
+  assert.deepEqual(f.notices.map(n => n.type), ['success', 'success', 'success']);
+});

@@ -627,7 +627,7 @@ const fetchXhsByRows = async (rowList, { activeFieldConfigs = [], onSuccess = nu
         method: 'post',
         timeout: 60000,
         headers: { 'authorization': `Bearer ${props.api_key}` },
-        data: { url, selected_field_keys: selectedFieldKeys }
+        data: { url, source: 'feishu_bitable_xhs_download', selected_field_keys: selectedFieldKeys }
       }));
 
       const res = response.data;
