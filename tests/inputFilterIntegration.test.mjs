@@ -428,7 +428,7 @@ test('作品详情：接口成功后本地写入失败，不把异常写入作�
   assert.match(notifications[0].message, /写入失败.*e11 is not iterable/);
 });
 
-test('作品详情失败时，是否带货排第一不覆盖原标记，也不改写后面的列', async () => {
+test('作品详情失败时，是否带货或 IP 属地排第一不覆盖原值，也不改写后面的列', async () => {
   const writes = [];
   const table = { getFieldById: async id => ({ setValue: async (_, value) => writes.push({ id, value }) }) };
   const bindings = {
@@ -437,11 +437,13 @@ test('作品详情失败时，是否带货排第一不覆盖原标记，也不�
   };
   bindings.writeErrorMessageToFirstField = pageHandler('VideoDataFetch', 'writeErrorMessageToFirstField', bindings);
   const fetch = pageHandler('VideoDataFetch', 'fetchVideoDataByRows', bindings);
-  const result = await fetch([{ recordId: 'row', url: 'https://example.test' }], {
-    sourceTable: table, writeFailureToCurrent: true, fieldNameToId: { 是否带货: 'goods', 标题: 'title' },
-    activeFieldConfigs: [{ key: 'is_goods_note', name: '是否带货' }, { key: 'title', name: '标题' }],
-  });
-  assert.equal(result.failCount, 1);
+  for (const first of [{ key: 'is_goods_note', name: '是否带货' }, { key: 'ip_location', name: 'IP属地' }]) {
+    const result = await fetch([{ recordId: 'row', url: 'https://example.test' }], {
+      sourceTable: table, writeFailureToCurrent: true, fieldNameToId: { [first.name]: first.key, 标题: 'title' },
+      activeFieldConfigs: [first, { key: 'title', name: '标题' }],
+    });
+    assert.equal(result.failCount, 1);
+  }
   assert.deepEqual(writes, []);
 });
 
