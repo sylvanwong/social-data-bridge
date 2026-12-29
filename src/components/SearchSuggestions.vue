@@ -29,6 +29,7 @@ const PLATFORM_OPTIONS = [
   { value: 'weibo', label: '微博' },
   { value: 'haokan', label: '好看视频' },
   { value: 'toutiao', label: '今日头条' },
+  { value: 'baidu', label: '百度' },
   { value: 'baidu-tieba', label: '百度贴吧' },
   { value: 'zhihu', label: '知乎' },
   { value: 'x', label: 'X' },
